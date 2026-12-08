@@ -1,0 +1,209 @@
+import Anthropic from '@anthropic-ai/sdk';
+import { parseTerms } from './glossary';
+import type { ModelId, Settings } from './settings';
+
+type StreamParams = Parameters<Anthropic['beta']['messages']['stream']>[0];
+
+export interface TermCard {
+  term: string;
+  zh: string;
+  note: string;
+}
+
+export interface Turn {
+  source: string;
+  translation: string;
+}
+
+export class RefusalError extends Error {
+  constructor() {
+    super('模型拒絕處理這段內容');
+  }
+}
+
+/**
+ * Per-model request settings, tuned for captions that must appear quickly.
+ * Opus 5.5 and Sonnet 5.5 can decline a request on a safety classifier; the
+ * server-side fallback re-runs a declined request on another model within the
+ * same call. Haiku 5.5 has no server-side fallback but lets thinking be turned
+ * off, which is what makes it the fastest option.
+ */
+function tuning(model: ModelId): Partial<StreamParams> {
+  if (model === 'claude-haiku-5-5') {
+    return { thinking: { type: 'disabled' }, output_config: { effort: 'low' } };
+  }
+  return {
+    output_config: { effort: 'low' },
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+  };
+}
+
+function sessionNotes(settings: Settings): string {
+  const parts: string[] = [];
+  if (settings.talkContext.trim()) {
+    parts.push(`About this session (provided by the listener):\n${settings.talkContext.trim()}`);
+  }
+  const terms = parseTerms(settings.customTerms);
+  if (terms.length) {
+    parts.push(`Terms the listener expects to come up, spelled correctly:\n${terms.join(', ')}`);
+  }
+  return parts.length ? `\n\n${parts.join('\n\n')}` : '';
+}
+
+const SITUATION = `You work inside an app that a neurosurgeon from Taiwan uses on an iPad while sitting in a medical conference or a hands-on surgical workshop. A speech recognizer transcribes the speaker in real time. The listener follows spoken English with effort, and uses the app to keep up with what is being said.
+
+The transcript comes from speech recognition, so it contains errors, most often on specialist vocabulary and with accented speakers. When a word is clearly a misrecognition of a term that fits the context (for example "peak a" for PICA, or "simpson great" for Simpson grade), work from what the speaker meant. When you cannot tell, keep the original wording instead of guessing.
+
+Write Traditional Chinese the way clinicians in Taiwan's hospitals actually speak and read: Chinese sentences with the medical and technical terms left in English. Anatomy, diseases, procedures, devices, drugs, grading scales, trial names, abbreviations and eponyms stay in English ("MMA embolization", "Spetzler-Martin grade III", "gross total resection", "EVD", "5-ALA"), because that is how the listener knows them; a Chinese rendering would be slower to read. Everything else is translated into natural Chinese. Numbers, units, percentages, doses and p-values are carried over exactly.`;
+
+const TRANSLATE_TASK = `Your job here is live captions. You receive one short segment of the transcript at a time and your translation appears on screen a second or two later, while the speaker keeps talking. The listener only glances at it, so it has to be readable at once: concise spoken Chinese, without the speaker's filler words and false starts.
+
+Segments are cut at pauses and sentence ends, so one may begin or end mid-sentence. Translate what is there. Earlier segments are given only as context for terminology and pronouns; do not repeat or summarise them, and do not complete an unfinished sentence.
+
+Reply with the caption text for the current segment and nothing else: no quotation marks, labels or notes. If the segment is only filler or noise, reply with "…".`;
+
+const CARDS_TASK = `Your job here is term cards. Beside the captions the app shows short cards for things in the talk that this listener may not know, or may not have caught. You are given the newest stretch of transcript and the list of terms that already have a card.
+
+Pick at most three terms from the new transcript that are worth a card for this listener, and often none: an empty list is the right answer whenever nothing in the passage would make them stop and wonder. Never repeat a term that already has a card.
+
+For each card: "term" is the term in English as it should be spelled (correcting the recognizer if needed); "zh" is its Chinese name or a gloss of a few characters; "note" is one sentence in Traditional Chinese, 40 characters at most, saying what it is and why it matters at this point in the talk.`;
+
+const RECAP_TASK = `Your job here is a recap. The listener lost the thread for a moment and tapped "what did I miss". You are given the recent transcript. Tell them, in three to five short bullet points, what the speaker has been saying, in the order it was said, ending with the point the speaker is on now. Start each bullet with "• " on its own line. Reply with the bullets only.`;
+
+const EXPLAIN_TASK = `Your job here is to explain one passage. The listener tapped a caption they did not fully follow. You are given that passage and the transcript around it. In two to four sentences, explain what the speaker means: the clinical point being made and any background needed to follow it. Do not simply translate it again, since they have already read the translation. Reply with the explanation only.`;
+
+const CARDS_SCHEMA = {
+  type: 'object',
+  properties: {
+    cards: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          term: { type: 'string' },
+          zh: { type: 'string' },
+          note: { type: 'string' },
+        },
+        required: ['term', 'zh', 'note'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['cards'],
+  additionalProperties: false,
+};
+
+/** The key itself is the problem, so retrying with it is pointless. */
+export function isKeyProblem(err: unknown): boolean {
+  return err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError;
+}
+
+export function describeLlmError(err: unknown): string {
+  if (err instanceof RefusalError) return err.message;
+  if (err instanceof Anthropic.AuthenticationError) return 'Claude API key 無效';
+  if (err instanceof Anthropic.PermissionDeniedError) return 'Claude API key 沒有使用這個模型的權限';
+  if (err instanceof Anthropic.RateLimitError) return 'Claude 請求太頻繁，稍後再試';
+  if (err instanceof Anthropic.APIConnectionError) return '連不上 Claude（網路問題）';
+  if (err instanceof Anthropic.APIError) return `Claude 錯誤 ${err.status ?? ''}`.trim();
+  return err instanceof Error ? err.message : String(err);
+}
+
+export class Llm {
+  private readonly client: Anthropic;
+  private readonly model: ModelId;
+  private readonly notes: string;
+  private readonly listener: string;
+
+  constructor(settings: Settings, baseURL?: string) {
+    // The key belongs to the person using this page on their own device and is
+    // sent only to the Claude API, which is what this option acknowledges.
+    this.client = new Anthropic({
+      apiKey: settings.anthropicKey.trim(),
+      dangerouslyAllowBrowser: true,
+      maxRetries: 1,
+      timeout: 45_000,
+      ...(baseURL ? { baseURL } : {}),
+    });
+    this.model = settings.model;
+    this.notes = sessionNotes(settings);
+    this.listener = settings.listener.trim();
+  }
+
+  private async run(
+    task: string,
+    user: string,
+    maxTokens: number,
+    extra: { onText?: (soFar: string) => void; signal?: AbortSignal; schema?: Record<string, unknown> } = {},
+  ): Promise<string> {
+    const base = tuning(this.model);
+    const stream = this.client.beta.messages.stream(
+      {
+        model: this.model,
+        max_tokens: maxTokens,
+        // Identical for every call of the same kind in a session, so it can be cached.
+        system: [
+          { type: 'text', text: `${SITUATION}\n\n${task}${this.notes}`, cache_control: { type: 'ephemeral' } },
+        ],
+        messages: [{ role: 'user', content: user }],
+        ...base,
+        output_config: {
+          ...base.output_config,
+          ...(extra.schema ? { format: { type: 'json_schema' as const, schema: extra.schema } } : {}),
+        },
+      },
+      { signal: extra.signal },
+    );
+    if (extra.onText) {
+      const onText = extra.onText;
+      stream.on('text', (_delta, snapshot) => onText(snapshot));
+    }
+    const message = await stream.finalMessage();
+    if (message.stop_reason === 'refusal') throw new RefusalError();
+    return message.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('')
+      .trim();
+  }
+
+  /** Translate one caption segment; `onText` receives the translation as it streams. */
+  translate(segment: string, previous: Turn[], onText: (soFar: string) => void): Promise<string> {
+    const context = previous.length
+      ? `<earlier_segments>\n${previous
+          .map((t) => `${t.source}${t.translation ? `\n→ ${t.translation}` : ''}`)
+          .join('\n\n')}\n</earlier_segments>\n\n`
+      : '';
+    return this.run(TRANSLATE_TASK, `${context}<current_segment>\n${segment}\n</current_segment>`, 4096, { onText });
+  }
+
+  async cards(newTranscript: string, earlier: string, existing: string[]): Promise<TermCard[]> {
+    const task = `${CARDS_TASK}\n\nThe listener: ${this.listener}`;
+    const user = [
+      earlier ? `<earlier_transcript>\n${earlier}\n</earlier_transcript>` : '',
+      `<new_transcript>\n${newTranscript}\n</new_transcript>`,
+      `<terms_with_cards>\n${existing.join(', ') || '(none yet)'}\n</terms_with_cards>`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    const text = await this.run(task, user, 4096, { schema: CARDS_SCHEMA });
+    try {
+      const parsed = JSON.parse(text) as { cards?: TermCard[] };
+      return (parsed.cards ?? []).filter((c) => c && typeof c.term === 'string' && c.term.trim());
+    } catch {
+      return [];
+    }
+  }
+
+  recap(transcript: string, onText: (soFar: string) => void): Promise<string> {
+    return this.run(RECAP_TASK, `<recent_transcript>\n${transcript}\n</recent_transcript>`, 8000, { onText });
+  }
+
+  explain(passage: string, around: string, onText: (soFar: string) => void): Promise<string> {
+    return this.run(
+      EXPLAIN_TASK,
+      `<surrounding_transcript>\n${around}\n</surrounding_transcript>\n\n<passage>\n${passage}\n</passage>`,
+      4096,
+      { onText },
+    );
+  }
+}

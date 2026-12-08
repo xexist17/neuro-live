@@ -1,0 +1,850 @@
+import type { RecordingState } from '@soniox/client';
+import { LectureMic } from './audio';
+import { browserSttAvailable, startBrowserStt } from './browser-stt';
+import { runDemo } from './demo';
+import { Llm, describeLlmError, isKeyProblem, type Turn } from './llm';
+import { Segmenter } from './segmenter';
+import { MODELS, SOURCE_LANGS, loadSettings, saveSettings, type Engine, type ModelId, type Settings } from './settings';
+import { describeSttError, startStt, type SttEvents, type SttRun } from './stt';
+
+declare const __DEV__: boolean;
+
+// Test builds can point the two services at local stand-ins. Release builds
+// ignore these, so a crafted link cannot redirect the API keys.
+const query = new URLSearchParams(location.search);
+const DEV_STT = __DEV__ ? query.get('stt') ?? undefined : undefined;
+const DEV_LLM = __DEV__ ? query.get('llm') ?? undefined : undefined;
+
+// ---------------------------------------------------------------- data
+
+interface Seg {
+  id: number;
+  at: number;
+  source: string;
+  translation: string;
+  /** `plain` = shown in the source language only, because nothing is translating this run. */
+  state: 'pending' | 'done' | 'failed' | 'plain';
+  explanation?: string;
+  /** Recognizer translation before script conversion (recognizer-translated runs only). */
+  raw?: string;
+}
+
+interface Card {
+  id: number;
+  at: number;
+  kind: 'term' | 'recap';
+  term: string;
+  zh: string;
+  note: string;
+}
+
+interface Session {
+  segs: Seg[];
+  cards: Card[];
+}
+
+const SESSION_KEY = 'neurolive.session.v1';
+
+function loadSession(): Session {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SESSION_KEY) ?? 'null') as Session | null;
+    if (saved && Array.isArray(saved.segs) && Array.isArray(saved.cards)) {
+      // A translation that was in flight when the page closed will never arrive.
+      for (const seg of saved.segs) if (seg.state === 'pending') seg.state = 'failed';
+      return saved;
+    }
+  } catch {
+    // Unreadable storage: start clean.
+  }
+  return { segs: [], cards: [] };
+}
+
+let settings: Settings = loadSettings();
+let session: Session = loadSession();
+let isDemo = false;
+let nextId = Math.max(0, ...session.segs.map((s) => s.id), ...session.cards.map((c) => c.id)) + 1;
+
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+function save(): void {
+  if (isDemo || saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } catch {
+      // Storage full or unavailable; the transcript stays on screen and can still be exported.
+    }
+  }, 800);
+}
+
+// ---------------------------------------------------------------- elements
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
+
+const dot = $('dot');
+const statusText = $('status-text');
+const timerEl = $('timer');
+const levelEl = $('level');
+const toggle = $<HTMLButtonElement>('toggle');
+const notice = $('notice');
+const noticeText = $('notice-text');
+const captions = $('captions');
+const emptyEl = $('empty');
+const segmentsEl = $('segments');
+const liveEl = $('live');
+const jump = $('jump');
+const cardsEl = $('cards');
+const sideHint = $('side-hint');
+const dialog = $<HTMLDialogElement>('settings');
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ''): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
+function clock(at: number): string {
+  return new Date(at).toLocaleTimeString('zh-TW', { hour12: false });
+}
+
+// ---------------------------------------------------------------- notices
+
+let noticeTag = '';
+function showNotice(text: string, tag = ''): void {
+  noticeTag = tag;
+  noticeText.textContent = text;
+  notice.hidden = false;
+}
+function hideNotice(tag?: string): void {
+  if (tag !== undefined && tag !== noticeTag) return;
+  notice.hidden = true;
+}
+$('notice-close').addEventListener('click', () => hideNotice());
+
+// ---------------------------------------------------------------- captions
+
+interface SegView {
+  root: HTMLElement;
+  zh: HTMLElement;
+  en: HTMLElement;
+  explain: HTMLElement;
+}
+const segViews = new Map<number, SegView>();
+
+let stick = true;
+captions.addEventListener('scroll', () => {
+  stick = captions.scrollHeight - captions.scrollTop - captions.clientHeight < 90;
+  jump.hidden = stick;
+});
+function follow(): void {
+  if (stick) captions.scrollTop = captions.scrollHeight;
+}
+jump.addEventListener('click', () => {
+  stick = true;
+  jump.hidden = true;
+  follow();
+});
+
+/** `tentative` is unconfirmed translation text shown after the confirmed part. */
+function paintSeg(seg: Seg, tentative = ''): void {
+  const view = segViews.get(seg.id);
+  if (!view) return;
+  const text = (seg.translation + tentative).trim();
+  view.root.classList.toggle('plain', seg.state === 'plain');
+  view.zh.classList.toggle('pending', !text && seg.state !== 'failed');
+  view.zh.classList.toggle('failed', !text && seg.state === 'failed');
+  view.zh.textContent = text || (seg.state === 'failed' ? '（這段沒有翻譯）' : '…');
+  view.en.textContent = seg.source.trim();
+  view.explain.hidden = seg.explanation === undefined || view.explain.dataset.closed === '1';
+  view.explain.textContent = seg.explanation ?? '';
+}
+
+function mountSeg(seg: Seg): void {
+  const root = el('article', 'seg');
+  const view: SegView = { root, zh: el('p', 'zh'), en: el('p', 'en'), explain: el('p', 'explain') };
+  root.append(view.zh, view.en, view.explain);
+  root.addEventListener('click', () => void explain(seg));
+  segViews.set(seg.id, view);
+  segmentsEl.append(root);
+  emptyEl.hidden = true;
+  paintSeg(seg);
+}
+
+function addSegment(source: string): Seg {
+  const seg: Seg = { id: nextId++, at: Date.now(), source, translation: '', state: 'pending' };
+  session.segs.push(seg);
+  mountSeg(seg);
+  follow();
+  save();
+  return seg;
+}
+
+function setLive(firm: string, tentative: string): void {
+  liveEl.replaceChildren(el('span', 'firm', firm), document.createTextNode(tentative));
+  follow();
+}
+
+// ---------------------------------------------------------------- cards
+
+const cardViews = new Map<number, HTMLElement>();
+
+function paintCard(card: Card): void {
+  const root = cardViews.get(card.id);
+  if (!root) return;
+  if (card.kind === 'recap') {
+    root.replaceChildren(el('div', 'label', `重點回顧 ${clock(card.at).slice(0, 5)}`), el('p', 'note', card.note));
+  } else {
+    const head = el('div', '');
+    head.append(el('span', 'term', card.term), el('span', 'zh', card.zh));
+    root.replaceChildren(head, el('p', 'note', card.note));
+  }
+}
+
+function mountCard(card: Card, fresh: boolean): void {
+  const root = el('div', `card ${card.kind}${fresh ? ' fresh' : ''}`);
+  cardViews.set(card.id, root);
+  cardsEl.prepend(root);
+  paintCard(card);
+}
+
+function addCard(kind: Card['kind'], term: string, zh: string, note: string): Card {
+  const card: Card = { id: nextId++, at: Date.now(), kind, term, zh, note };
+  session.cards.push(card);
+  mountCard(card, true);
+  paintSideHint();
+  save();
+  return card;
+}
+
+function paintSideHint(): void {
+  // Without a Claude key there is nothing to put in the side panel, so give the room to the captions.
+  document.body.classList.toggle('no-side', !isDemo && !settings.anthropicKey.trim() && !session.cards.length);
+  if (isDemo) sideHint.textContent = '';
+  else if (!settings.anthropicKey.trim()) sideHint.textContent = '填入 Claude API key 後，這裡會出現術語卡與重點回顧。';
+  else if (!session.cards.length) sideHint.textContent = '聽到值得解釋的名詞時會出現在這裡。點任何一句字幕，可以看那一句的解釋。';
+  else sideHint.textContent = '';
+}
+
+function renderAll(): void {
+  segViews.clear();
+  cardViews.clear();
+  segmentsEl.replaceChildren();
+  cardsEl.replaceChildren();
+  emptyEl.hidden = session.segs.length > 0;
+  for (const seg of session.segs) mountSeg(seg);
+  for (const card of session.cards) mountCard(card, false);
+  setLive('', '');
+  paintSideHint();
+  stick = true;
+  follow();
+}
+
+function resetSession(): void {
+  session = { segs: [], cards: [] };
+  isDemo = false;
+  cardBuffer = '';
+  renderAll();
+  try {
+    localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // Nothing to remove.
+  }
+}
+
+// ---------------------------------------------------------------- language model
+
+let llm: Llm | null = null;
+
+/** The run's engine, or a fresh one so recap and explain also work after stopping. */
+function engine(): Llm | null {
+  if (llm) return llm;
+  return settings.anthropicKey.trim() ? new Llm(settings, DEV_LLM) : null;
+}
+
+function llmFailed(what: string, err: unknown): void {
+  if (isKeyProblem(err)) {
+    llm = null;
+    showNotice(`${describeLlmError(err)}，請到設定檢查。這次聆聽先只顯示原文。`);
+  } else {
+    showNotice(`${what}失敗：${describeLlmError(err)}`, 'llm');
+  }
+}
+
+async function translate(seg: Seg): Promise<void> {
+  const active = llm;
+  if (!active) {
+    seg.state = 'failed';
+    paintSeg(seg);
+    return;
+  }
+  const index = session.segs.indexOf(seg);
+  const previous: Turn[] = session.segs
+    .slice(Math.max(0, index - 3), index)
+    .map((s) => ({ source: s.source, translation: s.translation }));
+  try {
+    const text = await active.translate(seg.source, previous, (soFar) => {
+      seg.translation = soFar;
+      paintSeg(seg);
+      follow();
+    });
+    if (text) seg.translation = text;
+    seg.state = 'done';
+    hideNotice('llm');
+  } catch (err) {
+    seg.state = 'failed';
+    llmFailed('翻譯', err);
+  }
+  paintSeg(seg);
+  save();
+}
+
+// Term cards are made from batches of transcript, not per caption: a batch
+// gives the model enough context to judge what is worth a card.
+const CARD_BATCH = 400;
+let cardBuffer = '';
+let cardsBusy = false;
+
+async function makeCards(final = false): Promise<void> {
+  const active = llm;
+  if (!active || !settings.autoCards || cardsBusy) return;
+  if (cardBuffer.trim().length < (final ? 120 : CARD_BATCH)) return;
+  const fresh = cardBuffer.trim();
+  cardBuffer = '';
+  cardsBusy = true;
+  const all = session.segs.map((s) => s.source).join(' ');
+  const earlier = all.slice(0, Math.max(0, all.length - fresh.length)).slice(-600);
+  const existing = session.cards.filter((c) => c.kind === 'term').map((c) => c.term);
+  try {
+    const known = new Set(existing.map((t) => t.toLowerCase()));
+    for (const card of await active.cards(fresh, earlier, existing)) {
+      const key = card.term.trim().toLowerCase();
+      if (known.has(key)) continue;
+      known.add(key);
+      addCard('term', card.term.trim(), card.zh.trim(), card.note.trim());
+    }
+  } catch (err) {
+    // A missed batch of cards is not worth interrupting the captions for.
+    if (isKeyProblem(err)) llmFailed('術語卡', err);
+  } finally {
+    cardsBusy = false;
+  }
+  void makeCards();
+}
+
+async function recap(): Promise<void> {
+  const active = engine();
+  if (!active) {
+    showNotice('重點回顧需要 Claude API key，請到設定填入。');
+    return;
+  }
+  const cutoff = Date.now() - 4 * 60_000;
+  let recent = session.segs.filter((s) => s.at >= cutoff);
+  if (recent.length < 6) recent = session.segs.slice(-12);
+  const transcript = [...recent.map((s) => s.source), segmenter.pending].join('\n').trim();
+  if (transcript.length < 60) {
+    showNotice('內容還不夠多，晚一點再試。');
+    return;
+  }
+  const card = addCard('recap', '', '', '整理中…');
+  try {
+    const text = await active.recap(transcript, (soFar) => {
+      card.note = soFar;
+      paintCard(card);
+    });
+    if (text) card.note = text;
+  } catch (err) {
+    card.note = `整理失敗：${describeLlmError(err)}`;
+  }
+  paintCard(card);
+  save();
+}
+
+async function explain(seg: Seg): Promise<void> {
+  const view = segViews.get(seg.id);
+  if (!view || isDemo) return;
+  if (seg.explanation !== undefined) {
+    view.explain.dataset.closed = view.explain.dataset.closed === '1' ? '' : '1';
+    paintSeg(seg);
+    return;
+  }
+  const active = engine();
+  if (!active) {
+    showNotice('逐句解釋需要 Claude API key，請到設定填入。');
+    return;
+  }
+  const index = session.segs.indexOf(seg);
+  const around = session.segs
+    .slice(Math.max(0, index - 4), index + 3)
+    .map((s) => s.source)
+    .join('\n');
+  seg.explanation = '…';
+  paintSeg(seg);
+  try {
+    const text = await active.explain(seg.source, around, (soFar) => {
+      seg.explanation = soFar;
+      paintSeg(seg);
+    });
+    if (text) seg.explanation = text;
+    save();
+  } catch (err) {
+    delete seg.explanation;
+    showNotice(`無法解釋這一句：${describeLlmError(err)}`);
+  }
+  paintSeg(seg);
+}
+
+// ---------------------------------------------------------------- recognizer → captions
+
+let partial = '';
+
+// With a Claude key: finalized text is cut into segments and each is translated by Claude.
+const segmenter = new Segmenter((text) => {
+  const seg = addSegment(text);
+  if (plainOnly) {
+    seg.state = 'plain';
+    paintSeg(seg);
+    return;
+  }
+  cardBuffer += ` ${text}`;
+  void translate(seg);
+  void makeCards();
+});
+
+// Without one, on the browser's recognizer: captions in the source language only.
+let plainOnly = false;
+
+// Without one, on Soniox: the recognizer translates, and rows fill in as both streams arrive.
+let sonioxTranslates = false;
+let block: Seg | null = null;
+let blockClosing = false;
+let lastFinalWasTranslation = false;
+let toTaiwan: (text: string) => string = (text) => text;
+
+async function loadConverter(): Promise<void> {
+  try {
+    const OpenCC = await import('opencc-js/cn2t');
+    toTaiwan = OpenCC.Converter({ from: 'cn', to: 'twp' });
+  } catch {
+    // Without the converter the recognizer's own script is shown as-is.
+  }
+}
+
+function closeBlock(): void {
+  if (block) save();
+  block = null;
+  blockClosing = false;
+}
+
+const sttEvents: SttEvents = {
+  onFinal(text) {
+    if (!sonioxTranslates) {
+      segmenter.push(text);
+      return;
+    }
+    // The recognizer sends a stretch of source, then its translation; a new
+    // stretch of source after a pause or a finished sentence starts a new row.
+    const sentenceDone = block !== null && block.source.length > 180 && /[.?!。？！]\s*$/.test(block.source);
+    if (!block || blockClosing || (lastFinalWasTranslation && sentenceDone)) {
+      closeBlock();
+      block = addSegment('');
+      block.state = 'done';
+      block.raw = '';
+    }
+    block.source += text;
+    lastFinalWasTranslation = false;
+    paintSeg(block);
+  },
+  onFinalTranslation(text) {
+    if (!block) return;
+    block.raw = (block.raw ?? '') + text;
+    block.translation = toTaiwan(block.raw);
+    lastFinalWasTranslation = true;
+    paintSeg(block);
+    follow();
+  },
+  onPartial(source, translation) {
+    partial = source;
+    setLive(sonioxTranslates ? '' : segmenter.pending, partial);
+    if (block && translation) {
+      paintSeg(block, toTaiwan(translation));
+      follow();
+    }
+  },
+  onEndpoint() {
+    if (sonioxTranslates) blockClosing = true;
+    else segmenter.endpoint();
+  },
+  onState: (state) => onSttState(state),
+  onError: (message) => showNotice(message),
+  onRestart() {
+    partial = '';
+    setLive(sonioxTranslates ? '' : segmenter.pending, '');
+  },
+};
+
+// ---------------------------------------------------------------- run lifecycle
+
+let recording: SttRun | null = null;
+let mic: LectureMic | null = null;
+let running = false;
+let sttState: RecordingState = 'idle';
+
+function setStatus(kind: 'idle' | 'on' | 'busy' | 'bad', text: string): void {
+  dot.className = `dot${kind === 'idle' ? '' : ` ${kind}`}`;
+  statusText.textContent = text;
+}
+
+function paintToggle(): void {
+  toggle.textContent = running ? '停止' : '開始聆聽';
+  toggle.className = running ? 'stop' : 'primary';
+  toggle.disabled = false;
+}
+
+let timerId: ReturnType<typeof setInterval> | null = null;
+function startTimer(): void {
+  const startedAt = Date.now();
+  const tick = () => {
+    const s = Math.floor((Date.now() - startedAt) / 1000);
+    const mm = String(Math.floor(s / 60)).padStart(2, '0');
+    timerEl.textContent = `${mm}:${String(s % 60).padStart(2, '0')}`;
+  };
+  tick();
+  timerId = setInterval(tick, 1000);
+}
+
+let wakeLock: WakeLockSentinel | null = null;
+async function holdWakeLock(): Promise<void> {
+  try {
+    wakeLock = (await navigator.wakeLock?.request('screen')) ?? null;
+  } catch {
+    // Not supported or refused: the user keeps the screen awake themselves.
+  }
+}
+
+const QUIET_PEAK = 0.01;
+const QUIET_AFTER_MS = 12_000;
+let lastLoud = 0;
+
+function onLevel(peak: number): void {
+  const db = 20 * Math.log10(Math.max(peak, 1e-4));
+  levelEl.style.width = `${Math.max(0, Math.min(100, ((db + 60) / 60) * 100))}%`;
+  if (peak > QUIET_PEAK) {
+    lastLoud = Date.now();
+    hideNotice('quiet');
+  } else if (sttState === 'recording' && Date.now() - lastLoud > QUIET_AFTER_MS && notice.hidden) {
+    showNotice('幾乎收不到聲音。請把 iPad 靠近講者或喇叭，或接上外接麥克風。', 'quiet');
+  }
+}
+
+function micErrorMessage(err: unknown): string {
+  if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
+    return '沒有麥克風權限。請在 Safari 網址列的「大小」選單 → 網站設定，把麥克風改成允許。';
+  }
+  if (err instanceof DOMException && err.name === 'NotFoundError') return '找不到麥克風。';
+  return describeSttError(err);
+}
+
+async function start(): Promise<void> {
+  if (running) return;
+  stopDemo();
+  const builtIn = settings.engine === 'browser';
+  if (!builtIn && !settings.sonioxKey.trim()) {
+    openSettings();
+    return;
+  }
+  if (builtIn && !browserSttAvailable()) {
+    showNotice('這個瀏覽器沒有內建語音辨識。請直接用 Safari 開啟這個網頁，或到設定改用 Soniox。');
+    return;
+  }
+  if (isDemo) resetSession();
+  running = true;
+  paintToggle();
+  hideNotice();
+  llm = settings.anthropicKey.trim() ? new Llm(settings, DEV_LLM) : null;
+  sonioxTranslates = !builtIn && !llm;
+  plainOnly = builtIn && !llm;
+  segmenter.reset();
+  closeBlock();
+  partial = '';
+  cardBuffer = '';
+  // The browser's recognizer owns the microphone, so there is no level to show.
+  document.body.classList.toggle('no-meter', builtIn);
+  if (builtIn) {
+    // Nothing may be awaited before this: iOS only starts recognition from inside the tap.
+    recording = startBrowserStt(settings.sourceLang, sttEvents);
+  } else {
+    setStatus('busy', '準備麥克風');
+    try {
+      mic = await LectureMic.open();
+    } catch (err) {
+      running = false;
+      paintToggle();
+      setStatus('idle', '待機');
+      showNotice(micErrorMessage(err));
+      return;
+    }
+    lastLoud = Date.now();
+    mic.onLevel = onLevel;
+    if (sonioxTranslates) void loadConverter();
+    recording = startStt({ settings, mic, translate: sonioxTranslates, wsUrl: DEV_STT }, sttEvents);
+  }
+  startTimer();
+  void holdWakeLock();
+}
+
+function finishRun(): void {
+  if (!running) return;
+  running = false;
+  segmenter.flush();
+  closeBlock();
+  void makeCards(true);
+  recording = null;
+  mic?.stop();
+  mic = null;
+  if (timerId) clearInterval(timerId);
+  timerId = null;
+  void wakeLock?.release();
+  wakeLock = null;
+  partial = '';
+  setLive('', '');
+  levelEl.style.width = '0';
+  hideNotice('quiet');
+  if (sttState !== 'error') setStatus('idle', '待機');
+  paintToggle();
+  save();
+}
+
+async function stop(): Promise<void> {
+  const active = recording;
+  if (!active) return;
+  toggle.disabled = true;
+  setStatus('busy', '收尾中');
+  // Normally the service confirms the last words within a second or two. If
+  // the connection is gone it never will, so don't leave the button stuck.
+  const gaveUp = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 6000));
+  try {
+    if ((await Promise.race([active.stop(), gaveUp])) === 'timeout') active.cancel();
+  } catch {
+    // Already closed; whatever arrived is on screen.
+  }
+  finishRun();
+}
+
+function onSttState(state: RecordingState): void {
+  sttState = state;
+  switch (state) {
+    case 'starting':
+    case 'connecting':
+      setStatus('busy', '連線中');
+      break;
+    case 'recording':
+      setStatus('on', plainOnly ? '聆聽中（僅原文）' : sonioxTranslates ? '聆聽中（內建翻譯）' : '聆聽中');
+      break;
+    case 'reconnecting':
+      setStatus('busy', '重新連線中');
+      break;
+    case 'error':
+      setStatus('bad', '已中斷');
+      finishRun();
+      break;
+    case 'stopped':
+    case 'canceled':
+      finishRun();
+      break;
+    default:
+      break;
+  }
+}
+
+toggle.addEventListener('click', () => void (running ? stop() : start()));
+$('recap').addEventListener('click', () => void recap());
+
+// The tablet sleeping or the browser being backgrounded stalls both the
+// microphone and the connection; pick both back up on return.
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    hiddenAt = Date.now();
+    return;
+  }
+  if (!running) return;
+  void holdWakeLock();
+  void mic?.wake();
+  if (Date.now() - hiddenAt > 5000) recording?.reconnect();
+});
+
+// ---------------------------------------------------------------- demo
+
+let demoAbort: AbortController | null = null;
+
+function stopDemo(): void {
+  demoAbort?.abort();
+  demoAbort = null;
+}
+
+$('demo').addEventListener('click', () => {
+  if (running || demoAbort) return;
+  resetSession();
+  isDemo = true;
+  paintSideHint();
+  showNotice('這是示範內容，不會連線也不會存檔。');
+  demoAbort = new AbortController();
+  void runDemo(
+    {
+      setLive,
+      addSegment(source) {
+        const seg = addSegment(source);
+        return {
+          setTranslation(text, done) {
+            seg.translation = text;
+            if (done) seg.state = 'done';
+            paintSeg(seg);
+            follow();
+          },
+        };
+      },
+      addTermCard: (term, zh, note) => void addCard('term', term, zh, note),
+      addRecap: (text) => void addCard('recap', '', '', text),
+    },
+    demoAbort.signal,
+  ).finally(() => {
+    demoAbort = null;
+  });
+});
+
+// ---------------------------------------------------------------- export
+
+function buildMarkdown(): string {
+  const first = session.segs[0]?.at ?? Date.now();
+  const lines: string[] = [`# NeuroLive 紀錄 ${new Date(first).toLocaleString('zh-TW', { hour12: false })}`, ''];
+  if (settings.talkContext.trim()) lines.push(settings.talkContext.trim(), '');
+  const recaps = session.cards.filter((c) => c.kind === 'recap');
+  const terms = session.cards.filter((c) => c.kind === 'term');
+  if (recaps.length) {
+    lines.push('## 重點回顧', '');
+    for (const card of recaps) lines.push(`### ${clock(card.at)}`, '', card.note, '');
+  }
+  if (terms.length) {
+    lines.push('## 術語', '');
+    for (const card of terms) lines.push(`- **${card.term}**（${card.zh}）：${card.note}`);
+    lines.push('');
+  }
+  lines.push('## 逐段字幕', '');
+  for (const seg of session.segs) {
+    if (seg.state === 'plain') lines.push(`**${clock(seg.at)}** ${seg.source.trim()}`, '');
+    else lines.push(`**${clock(seg.at)}** ${seg.translation.trim() || '（未翻譯）'}`, '', `> ${seg.source.trim()}`, '');
+    if (seg.explanation) lines.push(`解釋：${seg.explanation}`, '');
+  }
+  return lines.join('\n');
+}
+
+$('export').addEventListener('click', async () => {
+  if (!session.segs.length) {
+    showNotice('還沒有內容可以匯出。');
+    return;
+  }
+  const stamp = new Date(session.segs[0]!.at).toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  const file = new File([buildMarkdown()], `neurolive-${stamp}.md`, { type: 'text/markdown' });
+  // On iPad the share sheet is how a file reaches Files, Notes or AirDrop.
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      return;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+    }
+  }
+  const link = el('a', '');
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+});
+
+// ---------------------------------------------------------------- settings
+
+const fEngine = $<HTMLSelectElement>('f-engine');
+const fSoniox = $<HTMLInputElement>('f-soniox');
+const fAnthropic = $<HTMLInputElement>('f-anthropic');
+const fModel = $<HTMLSelectElement>('f-model');
+const fLang = $<HTMLSelectElement>('f-lang');
+const fContext = $<HTMLTextAreaElement>('f-context');
+const fTerms = $<HTMLTextAreaElement>('f-terms');
+const fListener = $<HTMLTextAreaElement>('f-listener');
+const fCards = $<HTMLInputElement>('f-cards');
+const fOriginal = $<HTMLInputElement>('f-original');
+
+for (const model of MODELS) fModel.append(new Option(model.label, model.id));
+for (const lang of SOURCE_LANGS) fLang.append(new Option(lang.label, lang.code));
+
+function applySettings(): void {
+  document.documentElement.style.setProperty('--scale', String(settings.fontScale));
+  document.body.classList.toggle('hide-original', !settings.showOriginal);
+  paintSideHint();
+}
+
+const sonioxField = $('soniox-field');
+fEngine.addEventListener('change', () => {
+  sonioxField.hidden = fEngine.value === 'browser';
+});
+
+function openSettings(): void {
+  fEngine.value = settings.engine;
+  sonioxField.hidden = settings.engine === 'browser';
+  fSoniox.value = settings.sonioxKey;
+  fAnthropic.value = settings.anthropicKey;
+  fModel.value = settings.model;
+  fLang.value = settings.sourceLang;
+  fContext.value = settings.talkContext;
+  fTerms.value = settings.customTerms;
+  fListener.value = settings.listener;
+  fCards.checked = settings.autoCards;
+  fOriginal.checked = settings.showOriginal;
+  dialog.showModal();
+}
+
+$('open-settings').addEventListener('click', openSettings);
+$('cancel-settings').addEventListener('click', () => dialog.close());
+$('settings-form').addEventListener('submit', () => {
+  settings = {
+    ...settings,
+    engine: fEngine.value as Engine,
+    sonioxKey: fSoniox.value.trim(),
+    anthropicKey: fAnthropic.value.trim(),
+    model: fModel.value as ModelId,
+    sourceLang: fLang.value,
+    talkContext: fContext.value,
+    customTerms: fTerms.value,
+    listener: fListener.value,
+    autoCards: fCards.checked,
+    showOriginal: fOriginal.checked,
+  };
+  saveSettings(settings);
+  applySettings();
+  if (running) showNotice('新的設定會在下次開始聆聽時生效。');
+});
+$('clear').addEventListener('click', () => {
+  if (running) {
+    showNotice('請先停止聆聽再清空。');
+  } else if (confirm('清空目前畫面上的字幕、術語卡與重點回顧？這個動作無法復原。')) {
+    stopDemo();
+    resetSession();
+  }
+  dialog.close();
+});
+
+function scaleFont(step: number): void {
+  settings.fontScale = Math.round(Math.max(0.7, Math.min(1.8, settings.fontScale + step)) * 10) / 10;
+  saveSettings(settings);
+  applySettings();
+  follow();
+}
+$('smaller').addEventListener('click', () => scaleFont(-0.1));
+$('larger').addEventListener('click', () => scaleFont(0.1));
+
+// ---------------------------------------------------------------- boot
+
+applySettings();
+renderAll();
+paintToggle();

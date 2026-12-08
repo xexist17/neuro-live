@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!--CSP-->
+<title>NeuroLive 會議即時字幕</title>
+<meta name="description" content="在醫學會議與工作坊即時聽寫講者、翻成保留英文術語的繁體中文，並附術語卡與重點回顧。">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="NeuroLive">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0f1318" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f4ef" media="(prefers-color-scheme: light)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="bar">
+  <div class="status" role="status">
+    <span class="dot" id="dot"></span>
+    <span id="status-text">待機</span>
+    <span class="timer" id="timer">00:00</span>
+    <span class="meter" title="收音音量"><i id="level"></i></span>
+  </div>
+  <div class="actions">
+    <button type="button" id="recap">剛剛講了什麼</button>
+    <button type="button" id="smaller" aria-label="縮小字體">A−</button>
+    <button type="button" id="larger" aria-label="放大字體">A＋</button>
+    <button type="button" id="export">匯出</button>
+    <button type="button" id="open-settings">設定</button>
+    <button type="button" id="toggle" class="primary">開始聆聽</button>
+  </div>
+</header>
+
+<div class="notice" id="notice" hidden>
+  <span id="notice-text"></span>
+  <button type="button" id="notice-close" aria-label="關閉提示">✕</button>
+</div>
+
+<main class="stage">
+  <section class="captions" id="captions">
+    <div class="empty" id="empty">
+      <h1>NeuroLive</h1>
+      <p>按「開始聆聽」，把 iPad 的麥克風朝向講者或喇叭。<br>字幕會把醫學專有名詞保留英文，右側整理術語與重點。</p>
+      <p><button type="button" id="demo">先看示範</button></p>
+    </div>
+    <div id="segments"></div>
+    <p class="live" id="live"></p>
+  </section>
+  <button type="button" class="jump" id="jump" hidden>↓ 回到最新</button>
+  <aside class="side">
+    <h2>術語與重點</h2>
+    <p class="side-hint" id="side-hint"></p>
+    <div id="cards"></div>
+  </aside>
+</main>
+
+<dialog id="settings">
+  <form method="dialog" id="settings-form">
+    <h2>設定</h2>
+
+    <label>
+      <span>語音辨識</span>
+      <select id="f-engine">
+        <option value="soniox">Soniox（建議：較準、會參考名詞表，約 US$0.12／小時）</option>
+        <option value="browser">瀏覽器內建（免費、不用 key；較不準，不參考名詞表）</option>
+      </select>
+    </label>
+
+    <label id="soniox-field">
+      <span>Soniox API key <em>使用 Soniox 時必填</em></span>
+      <input type="password" id="f-soniox" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <small>到 console.soniox.com 建立。</small>
+    </label>
+
+    <label>
+      <span>Claude API key <em>選填・翻譯、術語卡、重點回顧</em></span>
+      <input type="password" id="f-anthropic" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <small>到 platform.claude.com 建立。沒填的話：Soniox 會改用它的內建翻譯；瀏覽器內建辨識則只顯示原文。兩者都沒有術語卡與重點回顧。</small>
+    </label>
+
+    <div class="row">
+      <label>
+        <span>翻譯模型</span>
+        <select id="f-model"></select>
+      </label>
+      <label>
+        <span>講者語言</span>
+        <select id="f-lang"></select>
+      </label>
+    </div>
+
+    <label>
+      <span>這場在講什麼</span>
+      <textarea id="f-context" rows="3" placeholder="貼上講題、摘要或議程。例：Workshop: MMA embolization for chronic subdural hematoma — technique and complication avoidance"></textarea>
+      <small>辨識與翻譯都會參考，越具體越準。</small>
+    </label>
+
+    <label>
+      <span>這場會出現的專有名詞</span>
+      <textarea id="f-terms" rows="3" placeholder="一行一個：講者姓名、器械品牌、試驗名稱⋯⋯"></textarea>
+      <small>已內建約 250 個神經外科常用名詞，這裡只需要補充。</small>
+    </label>
+
+    <label>
+      <span>我的程度（決定哪些名詞需要術語卡）</span>
+      <textarea id="f-listener" rows="3"></textarea>
+    </label>
+
+    <label class="check"><input type="checkbox" id="f-cards"> 自動產生術語卡</label>
+    <label class="check"><input type="checkbox" id="f-original"> 字幕下方顯示原文</label>
+
+    <p class="fine">API key 只存在這台裝置的瀏覽器裡，只會傳給 Soniox 與 Anthropic。聆聽時的聲音與文字會送到所用的服務處理；選「瀏覽器內建」時，聲音由瀏覽器處理，可能會送到 Apple。</p>
+
+    <div class="dialog-actions">
+      <button type="button" id="clear" class="danger">清空本次紀錄</button>
+      <span class="spacer"></span>
+      <button type="button" id="cancel-settings">取消</button>
+      <button type="submit" class="primary">儲存</button>
+    </div>
+  </form>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

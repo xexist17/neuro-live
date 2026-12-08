@@ -1,0 +1,24 @@
+{
+  "name": "neuro-live",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "iPad live captions for neurosurgery talks: streaming speech recognition, translation that keeps English terms, term cards and recaps.",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:dev": "node build.mjs --dev",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && node build.mjs && node build.mjs --dev && node test/e2e.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0",
+    "@soniox/client": "^2.6.0",
+    "opencc-js": "^1.4.2"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "ws": "^8.23.1"
+  }
+}

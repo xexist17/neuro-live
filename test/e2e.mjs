@@ -1,0 +1,379 @@
+// End-to-end check of the built app in Chromium with a fake microphone and
+// local stand-ins for both services. Run with: npm test
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { build } from 'esbuild';
+import { startMockLlm, startMockStt, startStatic } from './mock-servers.mjs';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const SHOTS = process.env.SHOTS_DIR;
+
+const results = [];
+async function check(name, fn) {
+  try {
+    await fn();
+    results.push([true, name]);
+    console.log(`  ok  ${name}`);
+  } catch (err) {
+    results.push([false, name]);
+    console.log(`FAIL  ${name}\n      ${String(err.message).split('\n').join('\n      ')}`);
+  }
+}
+
+// ---- segmenter (pure logic, no browser)
+
+await build({ entryPoints: ['src/segmenter.ts'], outfile: 'dist-dev/segmenter.test.mjs', format: 'esm', logLevel: 'silent' });
+const { Segmenter } = await import('../dist-dev/segmenter.test.mjs');
+
+await check('segmenter: cuts long speech at sentence ends, holds short fragments', async () => {
+  const out = [];
+  const seg = new Segmenter((t) => out.push(t));
+  seg.push('This is the first sentence of the talk and it is fairly long. ');
+  assert.equal(out.length, 0, 'below the soft limit nothing is cut');
+  seg.push('Here is a second sentence that pushes the buffer past the limit for sure. And a third that is unfinished');
+  assert.equal(out.length, 1);
+  assert.ok(out[0].endsWith('for sure.'), out[0]);
+  assert.equal(seg.pending.trim(), 'And a third that is unfinished');
+  seg.endpoint();
+  assert.equal(out.length, 2, 'a pause flushes what is left');
+
+  seg.push('Okay.');
+  seg.endpoint();
+  assert.equal(out.length, 2, 'a short fragment waits');
+  seg.push(' Now the next point is about patient selection.');
+  seg.endpoint();
+  assert.equal(out.at(-1), 'Okay. Now the next point is about patient selection.');
+
+  seg.push('word '.repeat(80));
+  assert.ok(out.at(-1).length <= 320, 'unpunctuated speech is still cut');
+  assert.ok(seg.pending.length < 140);
+});
+
+// ---- browser
+
+const [site, stt, llm] = await Promise.all([startStatic('dist-dev'), startMockStt(), startMockLlm()]);
+const browser = await chromium.launch({
+  args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
+});
+
+async function open(settings, { viewport = { width: 1180, height: 820 }, mocks = true } = {}) {
+  const context = await browser.newContext({ viewport, acceptDownloads: true, colorScheme: 'dark' });
+  await context.addInitScript((s) => {
+    if (s && !localStorage.getItem('neurolive.settings.v1')) localStorage.setItem('neurolive.settings.v1', JSON.stringify(s));
+  }, settings);
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await page.goto(mocks ? `${site.url}/?stt=${encodeURIComponent(stt.url)}&llm=${encodeURIComponent(llm.url)}` : site.url);
+  return { context, page, errors };
+}
+
+const texts = (page, selector) => page.$$eval(selector, (nodes) => nodes.map((n) => n.textContent));
+const resetMocks = () => {
+  Object.assign(stt.state, { config: null, audioBytes: 0, ended: false });
+  llm.requests.length = 0;
+};
+
+await check('Claude run: audio streams, captions translate, cards, recap, explain, export, restore', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ sonioxKey: 'soniox-test', anthropicKey: 'claude-test', model: 'claude-opus-5-5' });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg .zh:not(.pending)').length >= 4, null, { timeout: 15000 });
+
+  // What the recognizer was asked for.
+  const config = stt.state.config;
+  assert.equal(stt.state.protocols[1], 'soniox-test', 'key travels in the WebSocket handshake');
+  assert.equal(config.model, 'stt-rt-v6');
+  assert.equal(config.audio_format, 'pcm_s16le');
+  assert.equal(config.num_channels, 1);
+  assert.ok([16000, 44100, 48000].includes(config.sample_rate), `sample rate ${config.sample_rate}`);
+  assert.deepEqual(config.language_hints, ['en']);
+  assert.equal(config.enable_endpoint_detection, true);
+  assert.equal(config.translation, undefined, 'Claude translates, so the recognizer does not');
+  assert.ok(config.context.terms.length > 250, `${config.context.terms.length} terms`);
+  assert.ok(config.context.terms.includes('MMA embolization'));
+  assert.ok(stt.state.audioBytes > 8000, 'microphone audio reached the recognizer');
+
+  // Captions.
+  const zh = await texts(page, '.seg .zh');
+  const en = await texts(page, '.seg .en');
+  assert.equal(en.length, 4, `segments: ${JSON.stringify(en)}`);
+  assert.ok(en[0].startsWith('Recurrence after burr hole'));
+  assert.ok(en[3].startsWith('Okay. We use a dual lumen balloon'), 'short fragment merged into the next sentence');
+  assert.ok(zh.every((t) => t.startsWith('【譯】')), JSON.stringify(zh));
+  assert.equal(await page.textContent('#status-text'), '聆聽中');
+
+  // What Claude was asked.
+  const translateReq = llm.requests.find((r) => r.body.system[0].text.includes('live captions'));
+  assert.equal(translateReq.headers.authorization, 'Bearer claude-test');
+  assert.equal(translateReq.body.model, 'claude-opus-5-5');
+  assert.equal(translateReq.body.stream, true);
+  assert.equal(translateReq.body.fallbacks, 'default');
+  assert.match(translateReq.headers['anthropic-beta'], /server-side-fallback-2026-07-01/);
+  assert.deepEqual(translateReq.body.output_config, { effort: 'low' });
+  assert.equal(translateReq.body.thinking, undefined);
+  assert.deepEqual(translateReq.body.system[0].cache_control, { type: 'ephemeral' });
+  const later = llm.requests.filter((r) => r.body.system[0].text.includes('live captions')).at(-1);
+  assert.ok(later.body.messages[0].content.includes('<earlier_segments>'), 'later segments carry context');
+
+  // Stop: the stream is ended properly, leftover text is flushed, cards are made.
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  assert.equal(stt.state.ended, true);
+  assert.equal(await page.textContent('#toggle'), '開始聆聽');
+  await page.waitForSelector('.card.term', { timeout: 5000 });
+  assert.deepEqual(await texts(page, '.card.term .term'), ['EMBOLISE']);
+  const cardsReq = llm.requests.find((r) => r.body.system[0].text.includes('term cards'));
+  assert.equal(cardsReq.body.output_config.format.type, 'json_schema');
+  assert.equal(cardsReq.body.output_config.effort, 'low');
+
+  // Recap and explain work after stopping.
+  await page.click('#recap');
+  await page.waitForFunction(() => document.querySelector('.card.recap .note')?.textContent.includes('EMBOLISE trial'));
+  await page.click('.seg:nth-child(3)');
+  await page.waitForFunction(() => document.querySelector('.seg:nth-child(3) .explain')?.textContent.includes('危險吻合'));
+  await page.click('.seg:nth-child(3)');
+  assert.equal(await page.isHidden('.seg:nth-child(3) .explain'), true, 'tapping again folds the explanation');
+
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/run-landscape.png` });
+
+  // Export.
+  const [download] = await Promise.all([page.waitForEvent('download'), page.click('#export')]);
+  const markdown = await readFile(await download.path(), 'utf8');
+  assert.match(download.suggestedFilename(), /^neurolive-\d{12}\.md$/);
+  for (const expected of ['## 重點回顧', '## 術語', '**EMBOLISE**', '## 逐段字幕', '> Recurrence after burr hole', '解釋：']) {
+    assert.ok(markdown.includes(expected), `export contains ${expected}`);
+  }
+
+  // A reload keeps the transcript.
+  await page.waitForTimeout(1000);
+  await page.reload();
+  assert.equal((await texts(page, '.seg .en')).length, 4);
+  assert.equal((await texts(page, '.card')).length, 2);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('Haiku: thinking off, no server-side fallback', async () => {
+  resetMocks();
+  const { context, page } = await open({ sonioxKey: 'soniox-test', anthropicKey: 'claude-test', model: 'claude-haiku-5-5' });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg .zh:not(.pending)').length >= 1, null, { timeout: 15000 });
+  const req = llm.requests[0];
+  assert.equal(req.body.model, 'claude-haiku-5-5');
+  assert.deepEqual(req.body.thinking, { type: 'disabled' });
+  assert.equal(req.body.fallbacks, undefined);
+  assert.equal(req.headers['anthropic-beta'], undefined);
+  await context.close();
+});
+
+await check('no Claude key: recognizer translates, output converted to Traditional Chinese', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ sonioxKey: 'soniox-test', anthropicKey: '' }, { viewport: { width: 820, height: 1180 } });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length >= 5 && document.querySelector('.seg:last-child .zh').textContent.includes('球囊'), null, { timeout: 15000 });
+  assert.deepEqual(stt.state.config.translation, { type: 'one_way', target_language: 'zh' });
+  const zh = await texts(page, '.seg .zh');
+  const en = await texts(page, '.seg .en');
+  assert.equal(zh[0], '慢性硬腦膜下血腫鑽孔引流後的復發率在多數系列中為百分之十到二十。');
+  assert.ok(en[1].startsWith('In the EMBOLISE trial'));
+  assert.ok(zh[1].includes('EMBOLISE 試驗'));
+  assert.equal(llm.requests.length, 0, 'nothing is sent to Claude');
+  assert.equal(await page.textContent('#status-text'), '聆聽中（內建翻譯）');
+  assert.equal(await page.isHidden('.side'), true, 'side panel is folded away without a Claude key');
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/soniox-portrait.png` });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('bad Claude key: one clear notice, captions fall back to the original text', async () => {
+  resetMocks();
+  const { context, page } = await open({ sonioxKey: 'soniox-test', anthropicKey: 'bad-key' });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg .zh.failed').length >= 3, null, { timeout: 15000 });
+  assert.ok((await page.textContent('#notice-text')).includes('Claude API key 無效'));
+  assert.ok(llm.requests.length <= 3, `stopped calling after the key was rejected (${llm.requests.length} calls)`);
+  assert.equal(await page.textContent('#status-text'), '聆聽中', 'recognition keeps going');
+  await page.click('#toggle');
+  await context.close();
+});
+
+await check('bad Soniox key: explains and returns to idle', async () => {
+  resetMocks();
+  const { context, page } = await open({ sonioxKey: 'bad-key', anthropicKey: '' });
+  await page.click('#toggle');
+  await page.waitForFunction(() => !document.querySelector('#notice').hidden, null, { timeout: 15000 });
+  assert.ok((await page.textContent('#notice-text')).includes('Soniox API key 無效'));
+  await page.waitForFunction(() => document.querySelector('#toggle').textContent === '開始聆聽');
+  assert.equal(await page.textContent('#status-text'), '已中斷');
+  await context.close();
+});
+
+await check('first run: start opens settings; saved settings persist; demo plays without network', async () => {
+  resetMocks();
+  const { context, page, errors } = await open(null);
+  await page.click('#toggle');
+  assert.equal(await page.evaluate(() => document.querySelector('#settings').open), true);
+  await page.fill('#f-soniox', 'abc');
+  await page.selectOption('#f-model', 'claude-haiku-5-5');
+  await page.fill('#f-context', 'MMA embolization workshop');
+  await page.click('#settings-form button[type=submit]');
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('neurolive.settings.v1')));
+  assert.equal(saved.sonioxKey, 'abc');
+  assert.equal(saved.model, 'claude-haiku-5-5');
+  assert.equal(saved.talkContext, 'MMA embolization workshop');
+
+  await page.click('#demo');
+  await page.waitForSelector('.card.recap', { timeout: 60000 });
+  assert.equal((await texts(page, '.seg')).length, 5);
+  assert.equal((await texts(page, '.card.term')).length, 2);
+  assert.equal(stt.state.config, null);
+  assert.equal(llm.requests.length, 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem('neurolive.session.v1')), null, 'demo is not saved');
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/demo-landscape.png` });
+  await page.click('#larger');
+  await page.click('#larger');
+  assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--scale')), '1.2');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// A scripted stand-in for the browser's own recognizer. Session 1 confirms one
+// sentence, then keeps a long one unconfirmed and ends without confirming it;
+// session 2 (after the app restarts it) confirms a third.
+function fakeSpeechRecognition() {
+  const LONG = Array.from({ length: 40 }, (_, i) => `word${i + 1}`).join(' ');
+  let sessions = 0;
+  window.__micRequests = 0;
+  const realGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = (c) => { window.__micRequests += 1; return realGetUserMedia(c); };
+  const result = (transcript, isFinal) => ({ isFinal, length: 1, 0: { transcript } });
+  window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() {
+      const session = ++sessions;
+      window.__recognizerLang = this.lang;
+      const emit = (results, resultIndex) => this.onresult?.({ resultIndex, results });
+      const steps = session === 1
+        ? [
+            () => this.onstart?.(),
+            () => emit([result('Recurrence after burr hole', false)], 0),
+            () => emit([result('Recurrence after burr hole evacuation runs between ten and twenty percent.', true)], 0),
+            ...[8, 16, 24, 32, 40].map((n) => () =>
+              emit([result('Recurrence after burr hole evacuation runs between ten and twenty percent.', true), result(LONG.split(' ').slice(0, n).join(' '), false)], 1)),
+            () => this.onend?.(),
+          ]
+        : session === 2
+          ? [
+              () => this.onstart?.(),
+              () => emit([result('Before you inject always look for the dangerous anastomoses.', true)], 0),
+            ]
+          : [() => this.onstart?.()];
+      steps.forEach((step, i) => setTimeout(step, 40 * (i + 1)));
+    }
+    stop() { setTimeout(() => this.onend?.(), 20); }
+    abort() { setTimeout(() => this.onend?.(), 20); }
+  };
+}
+
+const SPOKEN = ['Recurrence after burr hole evacuation runs between ten and twenty percent.',
+  Array.from({ length: 40 }, (_, i) => `word${i + 1}`).join(' '),
+  'Before you inject always look for the dangerous anastomoses.'].join(' ');
+
+await check('built-in recognizer + Claude: no Soniox, every word kept once across a restart, translated', async () => {
+  resetMocks();
+  const before = stt.state.connections;
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', model: 'claude-haiku-5-5' });
+  await page.addInitScript(fakeSpeechRecognition);
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#segments').textContent.includes('anastomoses'), null, { timeout: 15000 });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  await page.waitForFunction(() => document.querySelectorAll('.seg .zh.pending').length === 0);
+  const en = (await texts(page, '.seg .en')).join(' ').replace(/\s+/g, ' ').trim();
+  assert.equal(en, SPOKEN, 'transcript is complete, in order, with nothing repeated');
+  assert.ok((await texts(page, '.seg .zh')).every((t) => t.startsWith('【譯】')));
+  assert.equal(stt.state.connections, before, 'Soniox was never contacted');
+  assert.equal(await page.evaluate(() => window.__micRequests), 0, 'the app does not open the microphone itself');
+  assert.equal(await page.evaluate(() => window.__recognizerLang), 'en-US');
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.meter')).visibility), 'hidden');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('built-in recognizer, no keys at all: source-language captions only', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '' });
+  await page.addInitScript(fakeSpeechRecognition);
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#segments').textContent.includes('anastomoses'), null, { timeout: 15000 });
+  assert.equal(await page.textContent('#status-text'), '聆聽中（僅原文）');
+  assert.equal(await page.isHidden('.seg .zh'), true);
+  assert.equal(await page.isVisible('.seg .en'), true);
+  assert.equal(llm.requests.length, 0);
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/browser-plain.png` });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  const [download] = await Promise.all([page.waitForEvent('download'), page.click('#export')]);
+  const markdown = await readFile(await download.path(), 'utf8');
+  assert.ok(markdown.includes('Recurrence after burr hole') && !markdown.includes('未翻譯'));
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('built-in recognizer: dictation switched off is explained; settings hide the Soniox key', async () => {
+  const { context, page } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '' });
+  await page.addInitScript(() => {
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() { setTimeout(() => { this.onerror?.({ error: 'service-not-allowed' }); this.onend?.(); }, 20); }
+      stop() {} abort() {}
+    };
+  });
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#toggle').textContent === '開始聆聽' && !document.querySelector('#notice').hidden);
+  assert.ok((await page.textContent('#notice-text')).includes('啟用聽寫'));
+  await page.click('#open-settings');
+  assert.equal(await page.isHidden('#soniox-field'), true);
+  await page.selectOption('#f-engine', 'soniox');
+  assert.equal(await page.isVisible('#soniox-field'), true);
+  await context.close();
+});
+
+await check('release build: locked-down policy, ignores service overrides', async () => {
+  const html = await readFile('dist/index.html', 'utf8');
+  assert.match(html, /Content-Security-Policy/);
+  assert.match(html, /connect-src 'self' https:\/\/api\.anthropic\.com wss:\/\/\*\.soniox\.com/);
+
+  resetMocks();
+  const release = await startStatic('dist');
+  const before = stt.state.connections;
+  const context = await browser.newContext();
+  await context.addInitScript(() => localStorage.setItem('neurolive.settings.v1', JSON.stringify({ sonioxKey: 'soniox-test' })));
+  const page = await context.newPage();
+  const blocked = [];
+  page.on('console', (m) => { if (/Content Security Policy|Refused to/i.test(m.text()) && !/soniox\.com/.test(m.text())) blocked.push(m.text()); });
+  await page.goto(`${release.url}/?stt=${encodeURIComponent(stt.url)}&llm=${encodeURIComponent(llm.url)}`);
+  await page.click('#toggle');
+  await page.waitForTimeout(2500);
+  assert.equal(stt.state.connections, before, 'the override was ignored: no connection reached the stand-in');
+  assert.equal(llm.requests.length, 0);
+  assert.deepEqual(blocked, [], 'the page works within its own security policy');
+  const widths = await page.evaluate(() => [getComputedStyle(document.querySelector('.side')).display, document.documentElement.style.getPropertyValue('--scale')]);
+  assert.deepEqual(widths, ['none', '1'], 'side panel is folded without a Claude key; script-set styles are allowed');
+  await context.close();
+  release.close();
+});
+
+await browser.close();
+site.close();
+stt.close();
+llm.close();
+
+const failed = results.filter(([ok]) => !ok).length;
+console.log(`\n${results.length - failed}/${results.length} passed`);
+process.exit(failed ? 1 : 0);
