@@ -93,6 +93,9 @@ await check('Claude run: audio streams, captions translate, cards, recap, explai
   assert.equal(config.translation, undefined, 'Claude translates, so the recognizer does not');
   assert.ok(config.context.terms.length > 250, `${config.context.terms.length} terms`);
   assert.ok(config.context.terms.includes('MMA embolization'));
+  assert.ok(config.context.terms.includes('GSPN') && config.context.terms.includes('dura propria'), 'skull base terms sent');
+  const contextChars = config.context.terms.join(', ').length + (config.context.text ?? '').length;
+  assert.ok(contextChars <= 8000, `recognizer context ${contextChars} chars`);
   assert.ok(stt.state.audioBytes > 8000, 'microphone audio reached the recognizer');
 
   // Captions.
@@ -114,6 +117,8 @@ await check('Claude run: audio streams, captions translate, cards, recap, explai
   assert.deepEqual(translateReq.body.output_config, { effort: 'low' });
   assert.equal(translateReq.body.thinking, undefined);
   assert.deepEqual(translateReq.body.system[0].cache_control, { type: 'ephemeral' });
+  assert.ok(translateReq.body.system[0].text.includes("Meckel's cave"), 'translator gets the vocabulary');
+  assert.ok(translateReq.body.system[0].text.includes('〔聽不清〕'), 'translator told how to mark what it could not hear');
   const later = llm.requests.filter((r) => r.body.system[0].text.includes('live captions')).at(-1);
   assert.ok(later.body.messages[0].content.includes('<earlier_segments>'), 'later segments carry context');
 

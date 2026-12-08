@@ -3,7 +3,7 @@ import { LectureMic } from './audio';
 import { browserSttAvailable, startBrowserStt } from './browser-stt';
 import { runDemo } from './demo';
 import { Llm, describeLlmError, isKeyProblem, type Turn } from './llm';
-import { Segmenter } from './segmenter';
+import { BRISK, PATIENT, Segmenter } from './segmenter';
 import { MODELS, SOURCE_LANGS, loadSettings, saveSettings, type Engine, type ModelId, type Settings } from './settings';
 import { describeSttError, startStt, type SttEvents, type SttRun } from './stt';
 
@@ -280,7 +280,7 @@ async function translate(seg: Seg): Promise<void> {
   }
   const index = session.segs.indexOf(seg);
   const previous: Turn[] = session.segs
-    .slice(Math.max(0, index - 3), index)
+    .slice(Math.max(0, index - 6), index)
     .map((s) => ({ source: s.source, translation: s.translation }));
   try {
     const text = await active.translate(seg.source, previous, (soFar) => {
@@ -565,6 +565,7 @@ async function start(): Promise<void> {
   sonioxTranslates = !builtIn && !llm;
   plainOnly = builtIn && !llm;
   segmenter.reset();
+  segmenter.patience = builtIn ? PATIENT : BRISK;
   closeBlock();
   partial = '';
   cardBuffer = '';

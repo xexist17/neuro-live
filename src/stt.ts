@@ -47,16 +47,27 @@ export interface SttOptions {
   wsUrl?: string;
 }
 
+const CONTEXT_BUDGET = 8000; // characters, across the talk description and the terms
+const CONTEXT_TEXT_MAX = 3000;
+
 function buildContext(settings: Settings): TranscriptionContext {
   const general = [
     { key: 'domain', value: 'Neurosurgery' },
     { key: 'setting', value: 'Medical conference lecture or hands-on surgical workshop' },
   ];
-  const context: TranscriptionContext = {
-    general,
-    terms: parseTerms([settings.customTerms, DEFAULT_TERMS.join('\n')].join('\n')),
-  };
-  if (settings.talkContext.trim()) context.text = settings.talkContext.trim();
+  // The service limits how much context a session may carry. The talk
+  // description and the listener's own terms go first; the built-in list fills
+  // what is left.
+  const text = settings.talkContext.trim().slice(0, CONTEXT_TEXT_MAX);
+  let room = CONTEXT_BUDGET - text.length;
+  const terms: string[] = [];
+  for (const term of parseTerms([settings.customTerms, DEFAULT_TERMS.join('\n')].join('\n'))) {
+    room -= term.length + 2;
+    if (room < 0) break;
+    terms.push(term);
+  }
+  const context: TranscriptionContext = { general, terms };
+  if (text) context.text = text;
   return context;
 }
 

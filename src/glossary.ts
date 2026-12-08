@@ -22,11 +22,43 @@ CyberKnife, laser interstitial thermal therapy, LITT, RANO criteria, Karnofsky, 
 direct cortical stimulation, subcortical mapping, tractography, DTI, corticospinal tract,
 arcuate fasciculus, supplementary motor area, SMA syndrome`;
 
-const SKULL_BASE = `pterional, orbitozygomatic, retrosigmoid, translabyrinthine, far lateral,
-transsphenoidal, endoscopic endonasal approach, supraorbital keyhole, interhemispheric,
-transcallosal, supracerebellar infratentorial, anterior petrosectomy, Kawase approach,
-cavernous sinus, Meckel's cave, cerebellopontine angle, CPA, foramen magnum, clivus,
-tentorium, sylvian fissure, anterior clinoidectomy, optic canal, nasoseptal flap, CSF leak,
+const SKULL_BASE = `pterional, orbitozygomatic, frontotemporal orbitozygomatic, FTOZ, subfrontal,
+bifrontal transbasal, supraorbital keyhole, lateral supraorbital, interhemispheric, transcallosal,
+subtemporal, middle fossa approach, extended middle fossa approach, anterior petrosectomy,
+Kawase approach, Kawase triangle, posterior petrosectomy, presigmoid, retrolabyrinthine,
+translabyrinthine, transcochlear, combined petrosal approach, retrosigmoid,
+retrosigmoid suprameatal, far lateral, transcondylar, extreme lateral,
+supracerebellar infratentorial, telovelar, transsphenoidal, endoscopic endonasal approach, EEA,
+transplanum, transtuberculum, transclival, transpterygoid, infratemporal fossa approach,
+Fisch type A, Dolenc approach, extradural anterior clinoidectomy, anterior clinoidectomy,
+pretemporal transcavernous, transcavernous, interdural dissection, middle fossa peeling,
+dura propria, periosteal dura, meningo-orbital band, MOB,
+cavernous sinus, lateral wall of the cavernous sinus, Meckel's cave, Parkinson's triangle,
+Glasscock's triangle, anteromedial triangle, anterolateral triangle, Mullan's triangle,
+Trautmann's triangle, Dorello's canal, petrous apex, petrous ridge, petroclival, sphenopetroclival,
+clivus, tuberculum sellae, planum sphenoidale, anterior clinoid process, posterior clinoid process,
+optic strut, optic canal, falciform ligament, distal dural ring, proximal dural ring, carotid cave,
+superior orbital fissure, SOF, foramen rotundum, foramen ovale, foramen spinosum, foramen lacerum,
+V1, V2, V3, gasserian ganglion, trigeminal impression, porus trigeminus,
+GSPN, greater superficial petrosal nerve, lesser petrosal nerve, geniculate ganglion, facial hiatus,
+arcuate eminence, superior semicircular canal, cochlea, internal acoustic canal, IAC,
+porus acusticus, fundus of the IAC, Bill's bar, transverse crest, tegmen tympani, eustachian tube,
+tensor tympani, petrous ICA, horizontal petrous carotid, paraclival carotid, petrolingual ligament,
+superior petrosal sinus, SPS, inferior petrosal sinus, sphenoparietal sinus, sigmoid sinus,
+transverse sinus, jugular bulb, jugular foramen, jugular tubercle, hypoglossal canal,
+occipital condyle, vein of Labbe, superior petrosal vein, Dandy's vein, tentorial incisura,
+tentorium, Liliequist membrane, oculomotor triangle, oculomotor nerve, trochlear nerve,
+abducens nerve, facial nerve, cochlear nerve, lower cranial nerves, vidian nerve, vidian canal,
+pterygopalatine fossa, infratemporal fossa, sphenoid sinus, sella, diaphragma sellae,
+pituitary stalk, cerebellopontine angle, CPA, foramen magnum, sylvian fissure,
+endolymphatic sac, mastoidectomy, sinodural angle, labyrinthectomy, digastric groove,
+sphenoid wing meningioma, clinoidal meningioma, tuberculum sellae meningioma,
+olfactory groove meningioma, petroclival meningioma, trigeminal schwannoma,
+jugular foramen schwannoma, glomus jugulare, paraganglioma, epidermoid cyst,
+esthesioneuroblastoma, nasoseptal flap, pericranial flap, fascia lata, fat graft,
+multilayer reconstruction, lumbar drain, CSF leak, facial nerve monitoring, ABR,
+hearing preservation, diamond burr, eggshell drilling, skeletonize, blue line,
+ultrasonic aspirator, CUSA, internal debulking, arachnoid plane, devascularization,
 exoscope, neuronavigation, intraoperative MRI`;
 
 const FUNCTIONAL = `deep brain stimulation, DBS, subthalamic nucleus, STN, GPi, VIM,
@@ -61,15 +93,27 @@ function split(block: string): string[] {
   return block.split(',').map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
 }
 
-export const DEFAULT_TERMS: string[] = [
-  ...split(VASCULAR),
-  ...split(TUMOR),
+function unique(terms: string[]): string[] {
+  const seen = new Set<string>();
+  return terms.filter((t) => {
+    const key = t.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// Skull base first: where the recognizer's context has to be trimmed to fit,
+// the end of the list is what goes.
+export const DEFAULT_TERMS: string[] = unique([
   ...split(SKULL_BASE),
+  ...split(TUMOR),
+  ...split(VASCULAR),
   ...split(FUNCTIONAL),
   ...split(SPINE),
   ...split(TRAUMA_CSF),
   ...split(TRIALS),
-];
+]);
 
 /** One term per line or comma-separated; blank lines and duplicates dropped. */
 export function parseTerms(text: string): string[] {

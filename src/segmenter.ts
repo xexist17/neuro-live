@@ -6,8 +6,21 @@
 const SOFT_LIMIT = 140; // past this, cut at the next sentence end
 const HARD_LIMIT = 320; // past this, cut at any clause or word break
 const MIN_PIECE = 40; // don't split off pieces shorter than this
-const SHORT = 24; // a fragment this short waits briefly to join what follows
-const SHORT_HOLD_MS = 2500;
+
+/** How long a fragment has to be before a pause alone makes it a caption. */
+export interface Patience {
+  short: number; // characters; anything shorter waits to join what follows
+  holdMs: number; // how long it waits
+}
+
+/** For a recognizer that punctuates and reports real pauses. */
+export const BRISK: Patience = { short: 24, holdMs: 2500 };
+/**
+ * For the browser's recognizer, which reports a "pause" every few words and
+ * mishears more: longer captions give the translator enough around a misheard
+ * word to work out what it was.
+ */
+export const PATIENT: Patience = { short: 90, holdMs: 3500 };
 
 const SENTENCE_END = /[.?!][)"'\]]?\s|[。？！]/g;
 const CLAUSE_BREAK = /[,;:]\s|[，；、]/g;
@@ -22,6 +35,7 @@ function lastMatchEnd(text: string, pattern: RegExp, from: number): number {
 export class Segmenter {
   private buffer = '';
   private timer: ReturnType<typeof setTimeout> | null = null;
+  patience: Patience = BRISK;
 
   constructor(private readonly emit: (text: string) => void) {}
 
@@ -51,11 +65,11 @@ export class Segmenter {
     this.clearTimer();
     const text = this.buffer.trim();
     if (!text) return;
-    if (text.length >= SHORT) {
+    if (text.length >= this.patience.short) {
       this.flush();
     } else {
       // "Okay." "So…" — let it ride along with the next sentence if one comes soon.
-      this.timer = setTimeout(() => this.flush(), SHORT_HOLD_MS);
+      this.timer = setTimeout(() => this.flush(), this.patience.holdMs);
     }
   }
 

@@ -1,5 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { parseTerms } from './glossary';
+import { DEFAULT_TERMS, parseTerms } from './glossary';
 import type { ModelId, Settings } from './settings';
 
 type StreamParams = Parameters<Anthropic['beta']['messages']['stream']>[0];
@@ -53,13 +53,23 @@ function sessionNotes(settings: Settings): string {
 
 const SITUATION = `You work inside an app that a neurosurgeon from Taiwan uses on an iPad while sitting in a medical conference or a hands-on surgical workshop. A speech recognizer transcribes the speaker in real time. The listener follows spoken English with effort, and uses the app to keep up with what is being said.
 
-The transcript comes from speech recognition, so it contains errors, most often on specialist vocabulary and with accented speakers. When a word is clearly a misrecognition of a term that fits the context (for example "peak a" for PICA, or "simpson great" for Simpson grade), work from what the speaker meant. When you cannot tell, keep the original wording instead of guessing.
+The transcript comes from speech recognition, and the recognizer does badly with specialist vocabulary and accented speakers. A term it does not know comes out as everyday words that sound similar: "peak a" for PICA, "simpson great" for Simpson grade, "cow a say triangle" for Kawase triangle, "mackerel cave" for Meckel's cave, "GST" for GSPN. So when a phrase makes no sense coming from a surgeon describing an operation, assume it is a misheard term and work out what was said. Use three things together: how the words sound, the anatomy and the step of the procedure the speaker is in the middle of, and the vocabulary list below. Then work from what the speaker meant, not from the recognizer's words.
+
+A reconstruction has to sound like what was recognized and has to fit the surgery being described. When nothing meets both tests, treat that stretch as not heard. Do not fill the gap with content the speaker might plausibly have said.
 
 Write Traditional Chinese the way clinicians in Taiwan's hospitals actually speak and read: Chinese sentences with the medical and technical terms left in English. Anatomy, diseases, procedures, devices, drugs, grading scales, trial names, abbreviations and eponyms stay in English ("MMA embolization", "Spetzler-Martin grade III", "gross total resection", "EVD", "5-ALA"), because that is how the listener knows them; a Chinese rendering would be slower to read. Everything else is translated into natural Chinese. Numbers, units, percentages, doses and p-values are carried over exactly.`;
 
+const VOCABULARY = `Vocabulary that comes up at these meetings, correctly spelled. It is a reference for recognising misheard terms, not a record of what was said:
+${DEFAULT_TERMS.join(', ')}`;
+
 const TRANSLATE_TASK = `Your job here is live captions. You receive one short segment of the transcript at a time and your translation appears on screen a second or two later, while the speaker keeps talking. The listener only glances at it, so it has to be readable at once: concise spoken Chinese, without the speaker's filler words and false starts.
 
-Segments are cut at pauses and sentence ends, so one may begin or end mid-sentence. Translate what is there. Earlier segments are given only as context for terminology and pronouns; do not repeat or summarise them, and do not complete an unfinished sentence.
+Segments are cut at pauses and sentence ends, so one may begin or end mid-sentence. Translate what is there. Earlier segments are given as context: for terminology and pronouns, and for working out a misheard word in the current segment from where the speaker is in the operation. Do not repeat or summarise them, and do not complete an unfinished sentence.
+
+The listener sees the recognizer's raw text in small print under your caption, so nothing is lost when you depart from it. Two marks keep the caption honest:
+- When you have reconstructed a misheard term and are not sure of it, put (?) directly after it, as in "dura propria(?)". A reconstruction you are confident of needs no mark.
+- When a stretch is garbled and nothing fits, put 〔聽不清〕 in its place and translate the rest.
+Never copy the recognizer's nonsense words into the caption; leftover English in a caption should only ever be real terminology.
 
 Reply with the caption text for the current segment and nothing else: no quotation marks, labels or notes. If the segment is only filler or noise, reply with "…".`;
 
@@ -67,9 +77,9 @@ const CARDS_TASK = `Your job here is term cards. Beside the captions the app sho
 
 Pick at most three terms from the new transcript that are worth a card for this listener, and often none: an empty list is the right answer whenever nothing in the passage would make them stop and wonder. Never repeat a term that already has a card.
 
-For each card: "term" is the term in English as it should be spelled (correcting the recognizer if needed); "zh" is its Chinese name or a gloss of a few characters; "note" is one sentence in Traditional Chinese, 40 characters at most, saying what it is and why it matters at this point in the talk.`;
+For each card: "term" is the term in English as it should be spelled (correcting the recognizer if needed); "zh" is its Chinese name or a gloss of a few characters; "note" is one sentence in Traditional Chinese, 40 characters at most, saying what it is and why it matters at this point in the talk. Make a card only for a term you are confident the speaker said; a garbled stretch you cannot reconstruct gets no card.`;
 
-const RECAP_TASK = `Your job here is a recap. The listener lost the thread for a moment and tapped "what did I miss". You are given the recent transcript. Tell them, in three to five short bullet points, what the speaker has been saying, in the order it was said, ending with the point the speaker is on now. Start each bullet with "• " on its own line. Reply with the bullets only.`;
+const RECAP_TASK = `Your job here is a recap. The listener lost the thread for a moment and tapped "what did I miss". You are given the recent transcript. Tell them, in three to five short bullet points, what the speaker has been saying, in the order it was said, ending with the point the speaker is on now. Where the transcript is too garbled to tell what was said, leave that part out instead of guessing. Start each bullet with "• " on its own line. Reply with the bullets only.`;
 
 const EXPLAIN_TASK = `Your job here is to explain one passage. The listener tapped a caption they did not fully follow. You are given that passage and the transcript around it. In two to four sentences, explain what the speaker means: the clinical point being made and any background needed to follow it. Do not simply translate it again, since they have already read the translation. Reply with the explanation only.`;
 
@@ -143,7 +153,7 @@ export class Llm {
         max_tokens: maxTokens,
         // Identical for every call of the same kind in a session, so it can be cached.
         system: [
-          { type: 'text', text: `${SITUATION}\n\n${task}${this.notes}`, cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: `${SITUATION}\n\n${VOCABULARY}\n\n${task}${this.notes}`, cache_control: { type: 'ephemeral' } },
         ],
         messages: [{ role: 'user', content: user }],
         ...base,
