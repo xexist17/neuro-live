@@ -95,6 +95,12 @@
       <small>Claude 沒有提供查詢餘額的方法，所以這是估計：把 <a href="https://platform.claude.com/spending/billing" target="_blank" rel="noopener">Console 的 Billing 頁面</a>顯示的餘額填進來，NeuroLive 會依每次呼叫的實際用量往下扣，顯示在計時器旁邊。只計算這台裝置上 NeuroLive 的用量，數字不準時回來這裡改成 Console 上的數字即可。<span id="spend-note"></span></small>
     </label>
 
+    <label>
+      <span>花費上限（US$）<em>到這個金額就停止呼叫 Claude</em></span>
+      <input type="number" id="f-limit" inputmode="decimal" min="0" step="1" placeholder="留空表示不設上限">
+      <small>這台裝置上 NeuroLive 的累計花費到這個金額後，不再呼叫 Claude，字幕只顯示原文，直到你調高上限。已經送出的幾個請求仍會完成，所以可能超過幾美分。這只管得到 NeuroLive；要對整個帳號設硬性上限，請到 Console 設定 spend limit。<span id="limit-note"></span></small>
+    </label>
+
     <div class="row">
       <label>
         <span>翻譯模型</span>

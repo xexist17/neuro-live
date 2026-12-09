@@ -320,11 +320,26 @@ let spending: Spending = loadSpending();
 const LOW_BALANCE = 1;
 let lowBalanceWarned = false;
 
+function limitReached(): boolean {
+  return settings.spendLimit !== null && spending.total >= settings.spendLimit;
+}
+
+function limitMessage(): string {
+  return `Claude 的累計花費已達你設的上限 US$${settings.spendLimit}，不再呼叫 Claude，字幕只顯示原文。要繼續請到設定調高「花費上限」，再重新開始聆聽。`;
+}
+
+let limitWarned = false;
+let nearLimitWarned = false;
+
 function paintSpend(): void {
   const left = remaining(spending);
+  const limit = settings.spendLimit;
   if (left !== null) {
     spendEl.textContent = `約剩 ${dollars(left)}`;
-    spendEl.classList.toggle('low', left < LOW_BALANCE);
+    spendEl.classList.toggle('low', left < LOW_BALANCE || limitReached());
+  } else if (limit !== null && spending.total > 0) {
+    spendEl.textContent = `已用 ${dollars(spending.total)}／${limit}`;
+    spendEl.classList.toggle('low', spending.total >= limit * 0.9);
   } else {
     spendEl.textContent = session.cost ? `本場 ${dollars(session.cost)}` : '';
     spendEl.classList.remove('low');
@@ -341,6 +356,21 @@ function spent(usd: number): void {
     save();
   }
   paintSpend();
+  const limit = settings.spendLimit;
+  if (limitReached()) {
+    // Requests already on their way still finish and are paid for; nothing new is sent.
+    llm = null;
+    if (!limitWarned) {
+      limitWarned = true;
+      showNotice(limitMessage());
+    }
+    return;
+  }
+  if (limit !== null && spending.total >= limit * 0.9 && !nearLimitWarned && notice.hidden) {
+    nearLimitWarned = true;
+    showNotice(`Claude 的累計花費 ${dollars(spending.total)}，接近你設的上限 US$${limit}。到上限後字幕會只剩原文。`);
+    return;
+  }
   const left = remaining(spending);
   if (left !== null && left < LOW_BALANCE && !lowBalanceWarned && notice.hidden) {
     lowBalanceWarned = true;
@@ -349,10 +379,15 @@ function spent(usd: number): void {
 }
 
 function makeLlm(): Llm | null {
-  if (!settings.anthropicKey.trim()) return null;
+  if (!settings.anthropicKey.trim() || limitReached()) return null;
   const made = new Llm(settings, DEV_LLM);
   made.onCost = spent;
   return made;
+}
+
+/** Why there is no Claude to ask, for a feature that needs it. */
+function noLlmMessage(feature: string): string {
+  return settings.anthropicKey.trim() && limitReached() ? limitMessage() : `${feature}需要 Claude API key，請到設定填入。`;
 }
 
 /** The run's engine, or a fresh one so recap and explain also work after stopping. */
@@ -499,7 +534,7 @@ async function makeCards(final = false): Promise<void> {
 async function recap(): Promise<void> {
   const active = engine();
   if (!active) {
-    showNotice('重點回顧需要 Claude API key，請到設定填入。');
+    showNotice(noLlmMessage('重點回顧'));
     return;
   }
   const cutoff = Date.now() - 4 * 60_000;
@@ -534,7 +569,7 @@ async function explain(seg: Seg): Promise<void> {
   }
   const active = engine();
   if (!active) {
-    showNotice('逐句解釋需要 Claude API key，請到設定填入。');
+    showNotice(noLlmMessage('逐句解釋'));
     return;
   }
   const index = session.segs.indexOf(seg);
@@ -826,6 +861,7 @@ async function start(): Promise<void> {
   }
   startTimer();
   void holdWakeLock();
+  if (!llm && settings.anthropicKey.trim() && limitReached()) showNotice(limitMessage());
 }
 
 function finishRun(): void {
@@ -1022,6 +1058,8 @@ const fNotes = $<HTMLInputElement>('f-notes');
 const fBalance = $<HTMLInputElement>('f-balance');
 const spendNote = $('spend-note');
 let balanceShown = '';
+const fLimit = $<HTMLInputElement>('f-limit');
+const limitNote = $('limit-note');
 const fOriginal = $<HTMLInputElement>('f-original');
 
 for (const model of MODELS) fModel.append(new Option(model.label, model.id));
@@ -1042,6 +1080,11 @@ function paintEngineFields(): void {
 }
 fEngine.addEventListener('change', paintEngineFields);
 
+function readLimit(text: string): number | null {
+  const value = Number.parseFloat(text);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 function openSettings(): void {
   localOption.hidden = !localSttSupported() && settings.engine !== 'local';
   fEngine.value = settings.engine;
@@ -1059,6 +1102,8 @@ function openSettings(): void {
   const left = remaining(spending);
   balanceShown = left === null ? '' : left.toFixed(2);
   fBalance.value = balanceShown;
+  fLimit.value = settings.spendLimit === null ? '' : String(settings.spendLimit);
+  limitNote.textContent = ` 目前累計已用 ${dollars(spending.total)}。`;
   spendNote.textContent = spending.total > 0 ? ` 這台裝置累計已用 ${dollars(spending.total)}。` : '';
   fOriginal.checked = settings.showOriginal;
   dialog.showModal();
@@ -1079,15 +1124,18 @@ $('settings-form').addEventListener('submit', () => {
     listener: fListener.value,
     autoCards: fCards.checked,
     autoNotes: fNotes.checked,
+    spendLimit: readLimit(fLimit.value),
     showOriginal: fOriginal.checked,
   };
+  limitWarned = false;
+  nearLimitWarned = false;
   if (fBalance.value.trim() !== balanceShown) {
     const entered = Number.parseFloat(fBalance.value);
     spending = { ...spending, balance: Number.isFinite(entered) && entered >= 0 ? entered : null, sinceBalance: 0 };
     saveSpending(spending);
     lowBalanceWarned = false;
-    paintSpend();
   }
+  paintSpend();
   saveSettings(settings);
   if (!isDemo && session.context !== settings.talkContext) {
     session.context = settings.talkContext;

@@ -415,9 +415,9 @@ await check('spending: each call is costed from its token counts and counted dow
   await context.close();
 });
 
-await check('spending: with no balance entered the bar shows what this session cost; an empty account is explained', async () => {
+await check('spending: with no balance or limit the bar shows what this session cost; an empty account is explained', async () => {
   resetMocks();
-  const { context, page } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', model: 'claude-haiku-5-5' });
+  const { context, page } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', model: 'claude-haiku-5-5', spendLimit: null });
   await page.addInitScript(fakeSkullBaseTalk);
   await page.reload();
   await page.click('#toggle');
@@ -436,6 +436,66 @@ await check('spending: with no balance entered the bar shows what this session c
   assert.ok((await texts(empty.page, '.seg .en'))[0].includes('GSPN'), 'the original text is still shown');
   assert.equal(await empty.page.isVisible('#spend'), false);
   await empty.context.close();
+});
+
+await check('spending limit: Claude is no longer called once the total reaches it; raising it resumes', async () => {
+  resetMocks();
+  // One Opus call on the stand-in costs US$0.0086, so US$0.02 is passed during the third call.
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', model: 'claude-opus-5-5', spendLimit: 0.02 });
+  await page.addInitScript(fakeSkullBaseTalk);
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#notice-text').textContent.includes('已達你設的上限 US$0.02'), null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length === 3, null, { timeout: 15000 });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  await page.waitForTimeout(1500);
+  const calls = llm.requests.length;
+  // Calls already on their way when the limit was passed are allowed to finish, nothing after them.
+  assert.ok(calls >= 3 && calls <= 6, `${calls} calls`);
+  assert.ok((await texts(page, '.seg .en')).every((t) => t.trim().length > 0), 'the original text is still shown');
+  const total = await page.evaluate(() => JSON.parse(localStorage.getItem('neurolive.usage.v1')).total);
+  assert.ok(total >= 0.02 && total < 0.06, `spent ${total}`);
+  assert.match(await page.textContent('#spend'), /^已用 US\$0\.0\d／0\.02$/);
+  assert.equal(await page.evaluate(() => document.querySelector('#spend').classList.contains('low')), true);
+
+  // Recap and a fresh start send nothing either, and say why.
+  await page.click('#notice-close');
+  await page.click('#recap');
+  await page.waitForFunction(() => document.querySelector('#notice-text').textContent.includes('已達你設的上限'));
+  await page.click('#notice-close');
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#notice-text').textContent.includes('已達你設的上限'), null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent.includes('僅原文'));
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  await page.waitForTimeout(600);
+  assert.equal(llm.requests.length, calls, 'no call after the limit');
+
+  // Raising the limit lets Claude be called again.
+  await page.click('#open-settings');
+  assert.equal(await page.inputValue('#f-limit'), '0.02');
+  assert.match(await page.textContent('#limit-note'), /累計已用 US\$0\.0\d/);
+  await page.fill('#f-limit', '5');
+  await page.click('#settings-form button[type=submit]');
+  await page.click('#recap');
+  await page.waitForSelector('.card.recap', { timeout: 15000 });
+  assert.ok(llm.requests.length > calls, 'called again after the limit was raised');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('spending limit: US$70 unless changed; an empty field means no limit', async () => {
+  const { context, page } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test' });
+  await page.click('#open-settings');
+  assert.equal(await page.inputValue('#f-limit'), '70');
+  await page.fill('#f-limit', '');
+  await page.click('#settings-form button[type=submit]');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('neurolive.settings.v1')).spendLimit), null);
+  await page.reload();
+  await page.click('#open-settings');
+  assert.equal(await page.inputValue('#f-limit'), '');
+  await context.close();
 });
 
 // Says one numbered sentence each time listening starts.

@@ -31,6 +31,8 @@ export interface Settings {
   autoCards: boolean;
   /** Write running notes of what the speaker covered, every minute or two. */
   autoNotes: boolean;
+  /** Stop calling Claude once this many US dollars have been spent in all; null for no limit. */
+  spendLimit: number | null;
   showOriginal: boolean;
   fontScale: number;
 }
@@ -49,6 +51,7 @@ const DEFAULTS: Settings = {
   listener: DEFAULT_LISTENER,
   autoCards: true,
   autoNotes: true,
+  spendLimit: 70,
   showOriginal: true,
   fontScale: 1,
 };
@@ -63,6 +66,9 @@ export function loadSettings(): Settings {
     const merged = { ...DEFAULTS, ...saved };
     if (!MODELS.some((m) => m.id === merged.model)) merged.model = DEFAULTS.model;
     if (merged.engine !== 'browser' && merged.engine !== 'local') merged.engine = 'soniox';
+    if (merged.spendLimit !== null && !(typeof merged.spendLimit === 'number' && merged.spendLimit >= 0)) {
+      merged.spendLimit = DEFAULTS.spendLimit;
+    }
     return merged;
   } catch {
     return { ...DEFAULTS };
