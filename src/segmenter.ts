@@ -18,11 +18,16 @@ export const BRISK: Patience = { short: 24, holdMs: 2500, hard: 320 };
 /**
  * For the browser's recognizer, which reports a "pause" every few words and
  * mishears more: longer captions give the translator enough around a misheard
- * word to work out what it was. It rarely punctuates, though, so a speaker who
- * does not pause would otherwise go uncaptioned until the hard limit: that is
- * kept to about ten seconds of speech.
+ * word to work out what it was. It rarely punctuates, so a speaker who does
+ * not pause goes uncaptioned until the hard limit, some twenty seconds.
  */
-export const PATIENT: Patience = { short: 90, holdMs: 3500, hard: 170 };
+export const PATIENT: Patience = { short: 90, holdMs: 3500, hard: 320 };
+/**
+ * The same, for a listener who would rather not wait: a non-stop speaker is
+ * cut after about ten seconds. The caption has less to go on, so a segment cut
+ * this way is looked at again once the words after it are in.
+ */
+export const PATIENT_FAST: Patience = { short: 90, holdMs: 3500, hard: 170 };
 
 const SENTENCE_END = /[.?!][)"'\]]?\s|[。？！]/g;
 const CLAUSE_BREAK = /[,;:]\s|[，；、]/g;
@@ -41,7 +46,8 @@ export class Segmenter {
   private timer: ReturnType<typeof setTimeout> | null = null;
   patience: Patience = BRISK;
 
-  constructor(private readonly emit: (text: string) => void) {}
+  /** `midSentence` is set when the text was cut for length alone, not at a pause or a sentence end. */
+  constructor(private readonly emit: (text: string, midSentence: boolean) => void) {}
 
   /** Finalized text not yet emitted, for the live line. */
   get pending(): string {
@@ -55,14 +61,16 @@ export class Segmenter {
       if (this.buffer.length < SOFT_LIMIT) return;
       let cut = lastMatchEnd(this.buffer, SENTENCE_END, MIN_PIECE);
       const hard = this.patience.hard;
+      let midSentence = false;
       if (cut < 0 && this.buffer.length >= hard) {
+        midSentence = true;
         cut = lastMatchEnd(this.buffer, CLAUSE_BREAK, MIN_PIECE);
         if (cut < 0) cut = lastMatchEnd(this.buffer.slice(0, hard), CLAUSE_START, MIN_PIECE);
         if (cut < 0) cut = this.buffer.lastIndexOf(' ', hard) + 1;
         if (cut <= 0) cut = hard;
       }
       if (cut < 0) return;
-      this.cutAt(cut);
+      this.cutAt(cut, midSentence);
     }
   }
 
@@ -90,10 +98,10 @@ export class Segmenter {
     this.buffer = '';
   }
 
-  private cutAt(index: number): void {
+  private cutAt(index: number, midSentence = false): void {
     const piece = this.buffer.slice(0, index).trim();
     this.buffer = this.buffer.slice(index);
-    if (piece) this.emit(piece);
+    if (piece) this.emit(piece, midSentence);
   }
 
   private clearTimer(): void {

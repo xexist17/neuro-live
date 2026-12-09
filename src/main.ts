@@ -1,10 +1,10 @@
 import type { RecordingState } from '@soniox/client';
 import { LectureMic } from './audio';
-import { browserSttAvailable, localSttSupported, prepareLocalStt, startBrowserStt } from './browser-stt';
+import { COMMIT_AT, COMMIT_AT_FAST, browserSttAvailable, localSttSupported, prepareLocalStt, startBrowserStt } from './browser-stt';
 import { DEFAULT_TERMS, parseTerms } from './glossary';
 import { runDemo } from './demo';
 import { Llm, describeLlmError, isKeyProblem, isOutOfCredit, type Prep, type Turn } from './llm';
-import { BRISK, PATIENT, Segmenter } from './segmenter';
+import { BRISK, PATIENT, PATIENT_FAST, Segmenter } from './segmenter';
 import {
   loadIndex,
   newSessionId,
@@ -561,10 +561,13 @@ async function translate(seg: Seg): Promise<void> {
 // second look once the speaker's next words are in: they often settle it.
 const UNSURE = /\(\?\)|（？）|〔聽不清〕/;
 const revised = new Set<number>();
+/** Captions cut off in mid-sentence, which get the second look whatever they say. */
+const cutShort = new Set<number>();
 
 async function revise(seg: Seg): Promise<void> {
   const active = llm;
-  if (!active || seg.state !== 'done' || revised.has(seg.id) || !UNSURE.test(seg.translation)) return;
+  if (!active || seg.state !== 'done' || revised.has(seg.id)) return;
+  if (!UNSURE.test(seg.translation) && !cutShort.has(seg.id)) return;
   const index = session.segs.indexOf(seg);
   const following = session.segs
     .slice(index + 1, index + 3)
@@ -718,8 +721,9 @@ async function explain(seg: Seg): Promise<void> {
 let partial = '';
 
 // With a Claude key: finalized text is cut into segments and each is translated by Claude.
-const segmenter = new Segmenter((text) => {
+const segmenter = new Segmenter((text, midSentence) => {
   const seg = addSegment(text);
+  if (midSentence && segmenter.patience === PATIENT_FAST) cutShort.add(seg.id);
   cutWaits.set(seg.id, waitingSince ? Date.now() - waitingSince : 0);
   // What is left over has been waiting since about now.
   waitingSince = (segmenter.pending + partial).trim() ? Date.now() : 0;
@@ -944,7 +948,10 @@ async function start(): Promise<void> {
   sonioxTranslates = !builtIn && !llm;
   plainOnly = builtIn && !llm;
   segmenter.reset();
-  segmenter.patience = builtIn ? PATIENT : BRISK;
+  const fast = settings.pace === 'fast';
+  segmenter.patience = !builtIn ? BRISK : fast ? PATIENT_FAST : PATIENT;
+  const commitAt = fast ? COMMIT_AT_FAST : COMMIT_AT;
+  cutShort.clear();
   waitingSince = 0;
   cutWaits.clear();
   paintLag(null, null);
@@ -969,13 +976,18 @@ async function start(): Promise<void> {
     await awaitPrep();
     const strong = talkTerms().slice(0, LOCAL_STRONG);
     const known = new Set(strong.map((t) => t.toLowerCase()));
-    recording = startBrowserStt(settings.sourceLang, sttEvents, {
-      strong,
-      normal: DEFAULT_TERMS.filter((t) => !known.has(t.toLowerCase())).slice(0, Math.min(LOCAL_HINTS, LOCAL_TOTAL - strong.length)),
-    });
+    recording = startBrowserStt(
+      settings.sourceLang,
+      sttEvents,
+      {
+        strong,
+        normal: DEFAULT_TERMS.filter((t) => !known.has(t.toLowerCase())).slice(0, Math.min(LOCAL_HINTS, LOCAL_TOTAL - strong.length)),
+      },
+      commitAt,
+    );
   } else if (builtIn) {
     // Nothing may be awaited before this: iOS only starts recognition from inside the tap.
-    recording = startBrowserStt(settings.sourceLang, sttEvents);
+    recording = startBrowserStt(settings.sourceLang, sttEvents, undefined, commitAt);
   } else {
     setStatus('busy', '準備麥克風');
     try {
@@ -1218,6 +1230,7 @@ function paintEngineFields(): void {
 fEngine.addEventListener('change', paintEngineFields);
 
 const fPrep = $<HTMLInputElement>('f-prep');
+const fPace = $<HTMLSelectElement>('f-pace');
 const prepBox = $<HTMLDetailsElement>('prep-box');
 const prepSummary = $('prep-summary');
 const prepTerms = $('prep-terms');
@@ -1251,6 +1264,7 @@ function openSettings(): void {
   fCards.checked = settings.autoCards;
   fNotes.checked = settings.autoNotes;
   fPrep.checked = settings.autoPrep;
+  fPace.value = settings.pace;
   paintPrepBox();
   // The field shows the estimate; changing it means the listener has a truer figure.
   const left = remaining(spending);
@@ -1279,6 +1293,7 @@ $('settings-form').addEventListener('submit', () => {
     autoCards: fCards.checked,
     autoNotes: fNotes.checked,
     autoPrep: fPrep.checked,
+    pace: fPace.value === 'fast' ? 'fast' : 'full',
     spendLimit: readLimit(fLimit.value),
     showOriginal: fOriginal.checked,
   };

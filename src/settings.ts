@@ -33,6 +33,12 @@ export interface Settings {
   autoNotes: boolean;
   /** Have Claude work out each talk's vocabulary from its description before listening. */
   autoPrep: boolean;
+  /**
+   * How long captions wait when the speaker does not pause (browser recognizers):
+   * `full` waits for more text, which makes misheard words easier to work out;
+   * `fast` captions sooner and revises once the following words are in.
+   */
+  pace: 'full' | 'fast';
   /** Stop calling Claude once this many US dollars have been spent in all; null for no limit. */
   spendLimit: number | null;
   showOriginal: boolean;
@@ -54,6 +60,7 @@ const DEFAULTS: Settings = {
   autoCards: true,
   autoNotes: true,
   autoPrep: true,
+  pace: 'full',
   spendLimit: 70,
   showOriginal: true,
   fontScale: 1,
@@ -69,6 +76,7 @@ export function loadSettings(): Settings {
     const merged = { ...DEFAULTS, ...saved };
     if (!MODELS.some((m) => m.id === merged.model)) merged.model = DEFAULTS.model;
     if (merged.engine !== 'browser' && merged.engine !== 'local') merged.engine = 'soniox';
+    if (merged.pace !== 'fast') merged.pace = 'full';
     if (merged.spendLimit !== null && !(typeof merged.spendLimit === 'number' && merged.spendLimit >= 0)) {
       merged.spendLimit = DEFAULTS.spendLimit;
     }

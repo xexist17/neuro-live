@@ -841,24 +841,51 @@ function fakeNonStopSpeaker() {
   };
 }
 
-await check('built-in recognizer: a speaker who never pauses is still captioned every few sentences, and the delay is shown', async () => {
+await check('built-in recognizer: a speaker who never pauses gets long captions by default, for the context', async () => {
   resetMocks();
   const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', autoPrep: false });
   await page.addInitScript(fakeNonStopSpeaker);
   await page.reload();
+  await page.click('#open-settings');
+  assert.equal(await page.inputValue('#f-pace'), 'full');
+  await page.click('#cancel-settings');
   assert.equal(await page.isVisible('#lag'), false);
   await page.click('#toggle');
-  // 120 words are about 830 characters: without a pause they used to wait for 320 at a time.
-  await page.waitForFunction(() => document.querySelectorAll('.seg').length >= 4, null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length >= 2, null, { timeout: 15000 });
   const during = await texts(page, '.seg .en');
-  assert.ok(during.every((t) => t.length <= 170), `caption lengths ${during.map((t) => t.length)}`);
-  assert.ok(during.some((t) => /^so /.test(t)), 'cut where a clause starts when there is one');
+  assert.ok(during.every((t) => t.length <= 320) && during[0].length > 240, `caption lengths ${during.map((t) => t.length)}`);
   await page.waitForFunction(() => /^延遲 \d+＋\d+ 秒$/.test(document.querySelector('#lag').textContent), null, { timeout: 15000 });
   await page.waitForTimeout(1200);
   await page.click('#toggle');
   await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  await page.waitForTimeout(500);
   const spoken = await page.evaluate(() => window.__spoken);
   assert.equal((await texts(page, '.seg .en')).join(' ').replace(/\s+/g, ' ').trim(), spoken, 'nothing lost or repeated');
+  assert.equal(llm.requests.filter((r) => r.body.messages[0].content.includes('<what_came_next>')).length, 0, 'no second looks');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('built-in recognizer, fast pace: captioned every few sentences, each revised once the next words are in', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', autoPrep: false, pace: 'fast' });
+  await page.addInitScript(fakeNonStopSpeaker);
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length >= 4, null, { timeout: 15000 });
+  const during = await texts(page, '.seg .en');
+  assert.ok(during.every((t) => t.length <= 170), `caption lengths ${during.map((t) => t.length)}`);
+  assert.ok(during.some((t) => /^so /.test(t)), 'cut where a clause starts when there is one');
+  await page.waitForTimeout(1500);
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  await page.waitForTimeout(800);
+  const spoken = await page.evaluate(() => window.__spoken);
+  const shown = await texts(page, '.seg .en');
+  assert.equal(shown.join(' ').replace(/\s+/g, ' ').trim(), spoken, 'nothing lost or repeated');
+  const again = llm.requests.filter((r) => r.body.messages[0].content.includes('<what_came_next>'));
+  assert.ok(again.length >= 3 && again.length <= shown.length - 1, `${again.length} second looks for ${shown.length} captions`);
+  assert.match(again[0].body.messages[0].content, /<current_segment>\nword0 /);
   assert.deepEqual(errors, []);
   await context.close();
 });

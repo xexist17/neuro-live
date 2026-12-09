@@ -93,7 +93,7 @@ The listener sees the recognizer's raw text in small print under your caption, s
 - 〔聽不清〕 is the last resort, for a stretch where even the context suggests nothing. It should be rare.
 Never copy the recognizer's nonsense words into the caption; leftover English in a caption should only ever be real terminology.
 
-Sometimes a segment comes back for a second look, with what the speaker said next added under it. That happens when your first caption left a (?) or a 〔聽不清〕: what follows often settles what the word was. Write the caption for the current segment again in full, resolving what the later speech makes clear and keeping the marks on what it does not. Translate only the current segment, not what came next.
+Sometimes a segment comes back for a second look, with what the speaker said next added under it. That happens when your first caption left a (?) or a 〔聽不清〕, or when the segment was cut off in mid-sentence: what follows often settles what a word was, and how the sentence turns out. Write the caption for the current segment again in full, resolving what the later speech makes clear and keeping the marks on what it does not. Translate only the current segment, not what came next.
 
 Reply with the caption text for the current segment and nothing else: no quotation marks, labels or notes. If the segment is only filler or noise, reply with "…".`;
 

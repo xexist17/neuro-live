@@ -28,7 +28,7 @@
     <span class="session-title" id="session-title"></span>
     <span class="prep" id="prep" title="Claude 依你輸入的主題，預先整理出這一場可能出現的專有名詞與流程大綱"></span>
     <span class="spend" id="spend" title="Claude API 的估計用量，只計算這台裝置上的 NeuroLive"></span>
-    <span class="rate" id="lag" title="最近一句字幕等了多久。前面的數字：講者的話等到湊成一段（停頓，或連續講了約十秒）的秒數。後面的數字：送出後 Claude 開始回覆的秒數。前面大代表講者沒停頓或辨識卡住；後面大代表 Claude 或網路慢"></span>
+    <span class="rate" id="lag" title="最近一句字幕等了多久。前面的數字：講者的話等到湊成一段（停頓，或連續講到夠長）的秒數。後面的數字：送出後 Claude 開始回覆的秒數。前面大代表講者沒停頓或辨識卡住；後面大代表 Claude 或網路慢"></span>
     <span class="rate" id="rate" title="過去一分鐘辨識到的字數。一般演講每分鐘約 120–160 個英文字"></span>
   </div>
   <div class="actions">
@@ -134,6 +134,15 @@
     <label>
       <span>我的程度（決定哪些名詞需要術語卡）</span>
       <textarea id="f-listener" rows="3"></textarea>
+    </label>
+
+    <label>
+      <span>字幕節奏<em>講者連續講不停時</em></span>
+      <select id="f-pace">
+        <option value="full">完整：累積較長一段再翻，聽錯的字猜得較準（會等二十秒左右）</option>
+        <option value="fast">快：約十秒先翻一版，下一段到了再自動修正（猜得較差、費用較高）</option>
+      </select>
+      <small>只影響「瀏覽器內建」與「Chrome 本機辨識」。講者有停頓時兩種都是一停頓就翻。</small>
     </label>
 
     <label class="check"><input type="checkbox" id="f-cards"> 自動產生術語卡</label>

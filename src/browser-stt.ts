@@ -98,10 +98,12 @@ const FATAL: Record<string, string> = {
  * leave a minute of speech untranslated, so once enough unconfirmed words pile
  * up, all but the newest few (which may still be revised) are treated as final.
  */
-const COMMIT_AT = 16;
+export const COMMIT_AT = 26;
+/** For a listener who would rather have the words sooner than settled. */
+export const COMMIT_AT_FAST = 16;
 const HOLD_BACK = 6;
 
-export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints): SttRun {
+export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, commitAt = COMMIT_AT): SttRun {
   const found = recognizerClass();
   if (!found) throw new Error('這個瀏覽器沒有內建語音辨識。');
   const Recognizer: RecognizerClass = found;
@@ -170,7 +172,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints):
       } else if (firstOpen) {
         firstOpen = false;
         let upTo = skip;
-        if (parts.length - skip >= COMMIT_AT * scale) {
+        if (parts.length - skip >= commitAt * scale) {
           upTo = parts.length - Math.round(HOLD_BACK * scale);
           events.onFinal(join(parts.slice(skip, upTo)));
         }
