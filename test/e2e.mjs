@@ -363,6 +363,47 @@ await check('Claude only: an unsure caption is settled by what came next; runnin
   await context.close();
 });
 
+// Recognizers disagree on how results are numbered. One reuses slot 0 for every
+// utterance; another keeps one slot whose text grows for the whole session.
+function fakeSlotReuse(cumulative) {
+  const LINES = [
+    'The first landmark is the arcuate eminence on the petrous ridge.',
+    'Next we identify the middle meningeal artery and coagulate it.',
+    'Then drilling starts in the Kawase triangle toward the posterior fossa dura.',
+  ];
+  let started = false;
+  window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() {
+      setTimeout(() => this.onstart?.(), 20);
+      if (started) return;
+      started = true;
+      LINES.forEach((line, i) => setTimeout(() => {
+        const transcript = cumulative ? LINES.slice(0, i + 1).join(' ') : line;
+        this.onresult?.({ resultIndex: 0, results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript } } } });
+      }, 150 * (i + 1)));
+    }
+    stop() { setTimeout(() => this.onend?.(), 20); }
+    abort() { setTimeout(() => this.onend?.(), 20); }
+  };
+}
+
+for (const cumulative of [false, true]) {
+  await check(`built-in recognizer: ${cumulative ? 'one growing result' : 'a reused result slot'} loses and repeats nothing`, async () => {
+    resetMocks();
+    const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '' });
+    await page.addInitScript(fakeSlotReuse, cumulative);
+    await page.reload();
+    await page.click('#toggle');
+    await page.waitForFunction(() => document.querySelector('#segments').textContent.includes('posterior fossa dura'), null, { timeout: 15000 });
+    await page.click('#toggle');
+    await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+    const en = (await texts(page, '.seg .en')).join(' ').replace(/\s+/g, ' ').trim();
+    assert.equal(en, 'The first landmark is the arcuate eminence on the petrous ridge. Next we identify the middle meningeal artery and coagulate it. Then drilling starts in the Kawase triangle toward the posterior fossa dura.');
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+}
+
 await check('built-in recognizer, no keys at all: source-language captions only', async () => {
   resetMocks();
   const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '' });

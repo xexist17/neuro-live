@@ -79,6 +79,8 @@ button.stop { background: transparent; border-color: var(--danger); color: var(-
 .dot.bad { background: var(--danger); }
 .timer { font-variant-numeric: tabular-nums; color: var(--muted); }
 .meter { width: 72px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; flex: none; }
+.rate { color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rate.low { color: var(--warn); }
 .meter i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 90ms linear; }
 
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }

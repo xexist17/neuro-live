@@ -84,6 +84,7 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getEl
 const dot = $('dot');
 const statusText = $('status-text');
 const timerEl = $('timer');
+const rateEl = $('rate');
 const levelEl = $('level');
 const toggle = $<HTMLButtonElement>('toggle');
 const notice = $('notice');
@@ -504,8 +505,45 @@ function closeBlock(): void {
   blockClosing = false;
 }
 
+// How much the recognizer is actually catching. A lecturer says roughly 120 to
+// 160 English words a minute; far fewer arriving means speech is going unheard,
+// which no later step can put back.
+const SPARSE_PER_MINUTE = 60;
+let heard: { at: number; count: number }[] = [];
+let sparseWarned = false;
+
+function countUnits(text: string): number {
+  const cjk = text.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g)?.length ?? 0;
+  const words = text.replace(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, ' ').match(/[\p{L}\p{N}]+/gu)?.length ?? 0;
+  return words + Math.round(cjk / 2);
+}
+
+function paintRate(elapsedMs: number): void {
+  const now = Date.now();
+  heard = heard.filter((h) => now - h.at <= 60_000);
+  if (elapsedMs < 30_000) {
+    rateEl.textContent = '';
+    return;
+  }
+  const window = Math.min(elapsedMs, 60_000);
+  const perMinute = Math.round((heard.reduce((sum, h) => sum + h.count, 0) * 60_000) / window);
+  const low = perMinute < SPARSE_PER_MINUTE;
+  rateEl.textContent = `每分鐘 ${perMinute} 字`;
+  rateEl.classList.toggle('low', low);
+  if (low && elapsedMs >= 60_000 && !sparseWarned && notice.hidden) {
+    sparseWarned = true;
+    showNotice(
+      `過去一分鐘只辨識到約 ${perMinute} 個字（一般演講每分鐘約 120–160 個）。如果講者一直在說話，代表很多內容沒被聽到：把裝置移近講者或喇叭，或接外接麥克風。`,
+      'sparse',
+    );
+  } else if (!low) {
+    hideNotice('sparse');
+  }
+}
+
 const sttEvents: SttEvents = {
   onFinal(text) {
+    heard.push({ at: Date.now(), count: countUnits(text) });
     if (!sonioxTranslates) {
       segmenter.push(text);
       return;
@@ -572,10 +610,13 @@ function paintToggle(): void {
 let timerId: ReturnType<typeof setInterval> | null = null;
 function startTimer(): void {
   const startedAt = Date.now();
+  heard = [];
+  sparseWarned = false;
   const tick = () => {
     const s = Math.floor((Date.now() - startedAt) / 1000);
     const mm = String(Math.floor(s / 60)).padStart(2, '0');
     timerEl.textContent = `${mm}:${String(s % 60).padStart(2, '0')}`;
+    if (s % 5 === 0) paintRate(Date.now() - startedAt);
   };
   tick();
   timerId = setInterval(tick, 1000);
@@ -682,6 +723,8 @@ function finishRun(): void {
   setLive('', '');
   levelEl.style.width = '0';
   hideNotice('quiet');
+  hideNotice('sparse');
+  rateEl.textContent = '';
   if (sttState !== 'error') setStatus('idle', '待機');
   paintToggle();
   save();

@@ -62,7 +62,7 @@ Write Traditional Chinese the way clinicians in Taiwan's hospitals actually spea
 const VOCABULARY = `Vocabulary that comes up at these meetings, correctly spelled. It is a reference for recognising misheard terms, not a record of what was said:
 ${DEFAULT_TERMS.join(', ')}`;
 
-const TRANSLATE_TASK = `Your job here is live captions. You receive one short segment of the transcript at a time and your translation appears on screen a second or two later, while the speaker keeps talking. The listener only glances at it, so it has to be readable at once: concise spoken Chinese, without the speaker's filler words and false starts.
+const TRANSLATE_TASK = `Your job here is live captions. You receive one short segment of the transcript at a time and your translation appears on screen a second or two later, while the speaker keeps talking. The listener only glances at it, so it has to be readable at once: concise spoken Chinese, without the speaker's filler words and false starts. Concise means no padding, not fewer facts: every step, structure, direction, number and warning the speaker gives stays in the caption.
 
 Segments are cut at pauses and sentence ends, so one may begin or end mid-sentence. Translate what is there. Earlier segments are given as context: for terminology and pronouns, and for working out a misheard word in the current segment from where the speaker is in the operation. Do not repeat or summarise them, and do not complete an unfinished sentence.
 

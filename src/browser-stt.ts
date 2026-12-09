@@ -67,7 +67,27 @@ export function startBrowserStt(lang: string, events: SttEvents): SttRun {
   let wanted = true;
   let active = false;
   let current: Recognizer | null = null;
-  let committed = new Map<number, number>(); // result index → units already emitted
+  let committed = new Map<number, string[]>(); // result index → units already emitted, normalized
+  const norm = (unit: string): string => unit.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+  /**
+   * How many leading units of a result repeat what was already emitted for it.
+   * Recognizers revise words as they go, and some reuse a result slot for the
+   * next utterance, so position alone cannot be trusted: counting on it would
+   * silently drop the start of every new utterance.
+   */
+  function alreadyEmitted(done: string[], now: string[]): number {
+    if (!done.length) return 0;
+    const span = Math.min(done.length, now.length);
+    let same = 0;
+    for (let k = 0; k < span; k++) if (now[k] === done[k]) same++;
+    if (same >= span * 0.6) return span; // the same text, grown or lightly revised
+    const tail = done.slice(-3);
+    for (let j = now.length - tail.length; j >= 0; j--) {
+      if (tail.every((unit, k) => now[j + k] === unit)) return j + tail.length; // start was rewritten
+    }
+    return 0; // a new utterance in a reused slot
+  }
   let pending = ''; // unconfirmed text that would be lost if the session ended now
   let startedAt = 0;
   let heardSomething = false;
@@ -88,20 +108,24 @@ export function startBrowserStt(lang: string, events: SttEvents): SttRun {
     for (let i = event.resultIndex; i < event.results.length; i++) {
       const result = event.results[i]!;
       const parts = units(result[0]?.transcript ?? '');
-      const done = committed.get(i) ?? 0;
+      const now = parts.map(norm);
+      const done = committed.get(i) ?? [];
+      const skip = alreadyEmitted(done, now);
+      // Text that shrank back keeps its record, so regrowing does not repeat it.
+      const shrank = skip === now.length && now.length < done.length;
       if (result.isFinal) {
-        const rest = join(parts.slice(done));
-        committed.set(i, parts.length);
+        const rest = join(parts.slice(skip));
+        if (!shrank) committed.set(i, now);
         if (rest) events.onFinal(rest);
         events.onEndpoint();
       } else if (firstOpen) {
         firstOpen = false;
-        let upTo = done;
-        if (parts.length - done >= COMMIT_AT * scale) {
+        let upTo = skip;
+        if (parts.length - skip >= COMMIT_AT * scale) {
           upTo = parts.length - Math.round(HOLD_BACK * scale);
-          committed.set(i, upTo);
-          events.onFinal(join(parts.slice(done, upTo)));
+          events.onFinal(join(parts.slice(skip, upTo)));
         }
+        if (!shrank) committed.set(i, now.slice(0, upTo));
         tentative += join(parts.slice(upTo));
       } else {
         tentative += join(parts);
@@ -131,7 +155,8 @@ export function startBrowserStt(lang: string, events: SttEvents): SttRun {
       fail('內建語音辨識一直無法啟動。請確認網路與聽寫設定，或到設定改用 Soniox。');
       return;
     }
-    setTimeout(begin, 200);
+    // Speech during the gap is lost, so restart at once unless the last start failed outright.
+    setTimeout(begin, quickFailures ? 400 : 50);
   }
 
   function begin(): void {
