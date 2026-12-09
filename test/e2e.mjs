@@ -782,6 +782,41 @@ await check('talk preparation: the prepared terms prime the recognizers that tak
   await bare.context.close();
 });
 
+await check('on-device recognizer: offered whenever the browser can recognize locally, with or without a term list; explained where it cannot', async () => {
+  // Local recognition without the newer term-list feature: still offered, runs without the list.
+  resetMocks();
+  const plain = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '', customTerms: 'Dr. Fukushima' });
+  await plain.page.addInitScript(fakeLocalRecognizer, false);
+  await plain.page.addInitScript(() => { window.SpeechRecognitionPhrase = undefined; });
+  await plain.page.reload();
+  await plain.page.click('#open-settings');
+  assert.equal(await plain.page.$eval('#f-engine option[value=local]', (o) => o.disabled), false);
+  assert.equal(await plain.page.isVisible('#local-missing'), false);
+  await plain.page.selectOption('#f-engine', 'local');
+  assert.match(await plain.page.textContent('#local-note'), /還不接受名詞表/);
+  await plain.page.click('#settings-form button[type=submit]');
+  await plain.page.click('#toggle');
+  await plain.page.waitForFunction(() => document.querySelector('#segments').textContent.includes('Kawase triangle'), null, { timeout: 15000 });
+  const ran = await plain.page.evaluate(() => window.__local);
+  assert.deepEqual(ran.sessions[0], { local: true, phrases: [] });
+  assert.equal(await plain.page.isVisible('#notice'), false);
+  await plain.page.click('#toggle');
+  await plain.page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  assert.deepEqual(plain.errors, []);
+  await plain.context.close();
+
+  // No local recognition at all: the choice stays in the list, greyed out, with the reason under it.
+  const none = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '' });
+  await none.page.addInitScript(fakeSpeechRecognition);
+  await none.page.reload();
+  await none.page.click('#open-settings');
+  assert.equal(await none.page.$eval('#f-engine option[value=local]', (o) => o.disabled), true);
+  assert.match(await none.page.$eval('#f-engine option[value=local]', (o) => o.textContent), /不支援/);
+  assert.match(await none.page.textContent('#local-missing'), /Chrome \d+.*缺少 SpeechRecognition\.available/);
+  assert.equal(await none.page.isVisible('#local-missing'), true);
+  await none.context.close();
+});
+
 // Recognizers disagree on how results are numbered. One reuses slot 0 for every
 // utterance; another keeps one slot whose text grows for the whole session.
 function fakeSlotReuse(cumulative) {

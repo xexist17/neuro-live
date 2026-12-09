@@ -55,16 +55,28 @@ export function browserSttAvailable(): boolean {
 
 const LOCALES: Record<string, string> = { en: 'en-US', ja: 'ja-JP', ko: 'ko-KR' };
 
-/** Whether this browser can recognize on the device and take a list of terms to lean towards. */
-export function localSttSupported(): boolean {
+/**
+ * What this browser lacks for recognizing on the device; empty when it can.
+ * The list of terms to lean towards is a later addition to browsers and is not
+ * required: without it the recognizer simply runs without the list.
+ */
+export function localSttMissing(): string[] {
   const found = recognizerClass();
-  return (
-    !!found &&
-    typeof found.available === 'function' &&
-    typeof found.install === 'function' &&
-    typeof phraseClass() === 'function' &&
-    'processLocally' in found.prototype
-  );
+  if (!found) return ['SpeechRecognition'];
+  const missing: string[] = [];
+  if (typeof found.available !== 'function') missing.push('SpeechRecognition.available');
+  if (typeof found.install !== 'function') missing.push('SpeechRecognition.install');
+  if (!('processLocally' in found.prototype)) missing.push('processLocally');
+  return missing;
+}
+
+export function localSttSupported(): boolean {
+  return localSttMissing().length === 0;
+}
+
+/** Whether the on-device recognizer here can be given a list of terms. */
+export function localSttTakesTerms(): boolean {
+  return typeof phraseClass() === 'function';
 }
 
 /** Makes sure the on-device model for this language is installed, downloading it if need be. */

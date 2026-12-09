@@ -1,6 +1,15 @@
 import type { RecordingState } from '@soniox/client';
 import { LectureMic } from './audio';
-import { COMMIT_AT, COMMIT_AT_FAST, browserSttAvailable, localSttSupported, prepareLocalStt, startBrowserStt } from './browser-stt';
+import {
+  COMMIT_AT,
+  COMMIT_AT_FAST,
+  browserSttAvailable,
+  localSttMissing,
+  localSttSupported,
+  localSttTakesTerms,
+  prepareLocalStt,
+  startBrowserStt,
+} from './browser-stt';
 import { DEFAULT_TERMS, parseTerms } from './glossary';
 import { runDemo } from './demo';
 import { Llm, describeLlmError, isKeyProblem, isOutOfCredit, type Prep, type Turn } from './llm';
@@ -1253,9 +1262,31 @@ function applySettings(): void {
 const sonioxField = $('soniox-field');
 const localNote = $('local-note');
 const localOption = fEngine.querySelector<HTMLOptionElement>('option[value="local"]')!;
+const localMissing = $('local-missing');
+const LOCAL_LABEL = localOption.textContent ?? '';
+
 function paintEngineFields(): void {
   sonioxField.hidden = fEngine.value !== 'soniox';
   localNote.hidden = fEngine.value !== 'local';
+}
+
+/** The on-device choice is always listed; where it cannot work, it says why instead of vanishing. */
+function paintLocalOption(): void {
+  const missing = localSttMissing();
+  const usable = missing.length === 0;
+  localOption.disabled = !usable && settings.engine !== 'local';
+  localOption.textContent = usable ? LOCAL_LABEL : '本機辨識（這個瀏覽器不支援，原因見下方）';
+  localMissing.hidden = usable;
+  if (usable) {
+    localNote.textContent = localSttTakesTerms()
+      ? '聲音不離開這台電腦，辨識時會偏向你的名詞表。第一次使用要下載語言模型。這個選項沒有在真實的 Chrome 上驗證過，準確度可能比「瀏覽器內建」好，也可能更差，請兩種都試。'
+      : '聲音不離開這台電腦。第一次使用要下載語言模型。這一版 Chrome 的本機辨識還不接受名詞表，所以不會偏向你的名詞。這個選項沒有在真實的 Chrome 上驗證過，準確度可能比「瀏覽器內建」好，也可能更差，請兩種都試。';
+    return;
+  }
+  const chrome = /Chrome\/(\d+)/.exec(navigator.userAgent)?.[1];
+  const mobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const who = mobile ? '手機和平板的瀏覽器' : chrome ? `這個瀏覽器（Chrome ${chrome}）` : '這個瀏覽器（不是 Chrome）';
+  localMissing.textContent = `「本機辨識」不能用：${who}沒有提供本機語音辨識（缺少 ${missing.join('、')}）。需要較新的電腦版 Chrome，請更新到最新版後再試。`;
 }
 fEngine.addEventListener('change', paintEngineFields);
 
@@ -1281,7 +1312,7 @@ function readLimit(text: string): number | null {
 }
 
 function openSettings(): void {
-  localOption.hidden = !localSttSupported() && settings.engine !== 'local';
+  paintLocalOption();
   fEngine.value = settings.engine;
   paintEngineFields();
   fSoniox.value = settings.sonioxKey;
