@@ -71,6 +71,8 @@ The listener sees the recognizer's raw text in small print under your caption, s
 - When a stretch is garbled and nothing fits, put 〔聽不清〕 in its place and translate the rest.
 Never copy the recognizer's nonsense words into the caption; leftover English in a caption should only ever be real terminology.
 
+Sometimes a segment comes back for a second look, with what the speaker said next added under it. That happens when your first caption left a (?) or a 〔聽不清〕: what follows often settles what the word was. Write the caption for the current segment again in full, resolving what the later speech makes clear and keeping the marks on what it does not. Translate only the current segment, not what came next.
+
 Reply with the caption text for the current segment and nothing else: no quotation marks, labels or notes. If the segment is only filler or noise, reply with "…".`;
 
 const CARDS_TASK = `Your job here is term cards. Beside the captions the app shows short cards for things in the talk that this listener may not know, or may not have caught. You are given the newest stretch of transcript and the list of terms that already have a card.
@@ -80,6 +82,10 @@ Pick at most three terms from the new transcript that are worth a card for this 
 For each card: "term" is the term in English as it should be spelled (correcting the recognizer if needed); "zh" is its Chinese name or a gloss of a few characters; "note" is one sentence in Traditional Chinese, 40 characters at most, saying what it is and why it matters at this point in the talk. Make a card only for a term you are confident the speaker said; a garbled stretch you cannot reconstruct gets no card.`;
 
 const RECAP_TASK = `Your job here is a recap. The listener lost the thread for a moment and tapped "what did I miss". You are given the recent transcript. Tell them, in three to five short bullet points, what the speaker has been saying, in the order it was said, ending with the point the speaker is on now. Where the transcript is too garbled to tell what was said, leave that part out instead of guessing. Start each bullet with "• " on its own line. Reply with the bullets only.`;
+
+const NOTES_TASK = `Your job here is running notes. Every minute or two the app hands you the newest stretch of transcript, with the notes you wrote for the stretch before it, and shows what you write in a panel beside the captions. Single captions suffer from recognition errors; over a longer stretch the speaker's point usually survives them, and these notes are how the listener keeps hold of it.
+
+Write one to three short bullets saying what the speaker covered in the new stretch: the step being performed, the landmarks and structures named, the pitfall being warned about, any numbers. Each bullet is one line that can be taken in at a glance. Do not restate the previous notes. Leave out whatever is too garbled to recover instead of guessing at it. Start each bullet with "• " on its own line and reply with the bullets only. If the stretch has nothing of substance (housekeeping, audience chatter, or only garbled text), reply with "…".`;
 
 const EXPLAIN_TASK = `Your job here is to explain one passage. The listener tapped a caption they did not fully follow. You are given that passage and the transcript around it. In two to four sentences, explain what the speaker means: the clinical point being made and any background needed to follow it. Do not simply translate it again, since they have already read the translation. Reply with the explanation only.`;
 
@@ -177,13 +183,21 @@ export class Llm {
   }
 
   /** Translate one caption segment; `onText` receives the translation as it streams. */
-  translate(segment: string, previous: Turn[], onText: (soFar: string) => void): Promise<string> {
+  translate(
+    segment: string,
+    previous: Turn[],
+    onText: (soFar: string) => void,
+    following = '',
+  ): Promise<string> {
     const context = previous.length
       ? `<earlier_segments>\n${previous
           .map((t) => `${t.source}${t.translation ? `\n→ ${t.translation}` : ''}`)
           .join('\n\n')}\n</earlier_segments>\n\n`
       : '';
-    return this.run(TRANSLATE_TASK, `${context}<current_segment>\n${segment}\n</current_segment>`, 4096, { onText });
+    const next = following ? `\n\n<what_came_next>\n${following}\n</what_came_next>` : '';
+    return this.run(TRANSLATE_TASK, `${context}<current_segment>\n${segment}\n</current_segment>${next}`, 4096, {
+      onText,
+    });
   }
 
   async cards(newTranscript: string, earlier: string, existing: string[]): Promise<TermCard[]> {
@@ -206,6 +220,11 @@ export class Llm {
 
   recap(transcript: string, onText: (soFar: string) => void): Promise<string> {
     return this.run(RECAP_TASK, `<recent_transcript>\n${transcript}\n</recent_transcript>`, 8000, { onText });
+  }
+
+  runningNotes(newTranscript: string, previousNotes: string, onText: (soFar: string) => void): Promise<string> {
+    const before = previousNotes ? `<previous_notes>\n${previousNotes}\n</previous_notes>\n\n` : '';
+    return this.run(NOTES_TASK, `${before}<new_transcript>\n${newTranscript}\n</new_transcript>`, 4096, { onText });
   }
 
   explain(passage: string, around: string, onText: (soFar: string) => void): Promise<string> {

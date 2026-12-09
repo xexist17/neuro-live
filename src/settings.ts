@@ -29,6 +29,8 @@ export interface Settings {
   /** Who is reading, so term cards skip what they already know. */
   listener: string;
   autoCards: boolean;
+  /** Write running notes of what the speaker covered, every minute or two. */
+  autoNotes: boolean;
   showOriginal: boolean;
   fontScale: number;
 }
@@ -46,6 +48,7 @@ const DEFAULTS: Settings = {
   customTerms: '',
   listener: DEFAULT_LISTENER,
   autoCards: true,
+  autoNotes: true,
   showOriginal: true,
   fontScale: 1,
 };

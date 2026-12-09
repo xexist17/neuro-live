@@ -127,9 +127,14 @@ export function startMockLlm() {
         : [];
       return JSON.stringify({ cards });
     }
+    if (system.includes('running notes')) return '• 從 GSPN 由外往內剝離 dura propria。\n• 注意 petrous ICA 的位置。';
     if (system.includes('recap')) return '• 引流後復發率約 10–20%。\n• EMBOLISE trial 顯示加做栓塞可降低再手術率。';
     if (system.includes('explain one passage')) return '講者的意思是，栓塞前要先確認危險吻合，避免誤栓造成失明。';
     const segment = user.split('<current_segment>')[1].split('</current_segment>')[0].trim();
+    // A misheard phrase: guessed at on the first look, settled once the next words are given.
+    if (segment.includes('funeral home')) {
+      return user.includes('<what_came_next>') ? '找到 GSPN 後，由外往內剝離 dura propria' : '找到 GSPN 後，由外往內剝離 dura propria(?)';
+    }
     return `【譯】${segment.slice(0, 48)}`;
   }
 

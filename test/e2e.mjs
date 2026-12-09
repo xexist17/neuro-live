@@ -147,7 +147,7 @@ await check('Claude run: audio streams, captions translate, cards, recap, explai
   const [download] = await Promise.all([page.waitForEvent('download'), page.click('#export')]);
   const markdown = await readFile(await download.path(), 'utf8');
   assert.match(download.suggestedFilename(), /^neurolive-\d{12}\.md$/);
-  for (const expected of ['## 重點回顧', '## 術語', '**EMBOLISE**', '## 逐段字幕', '> Recurrence after burr hole', '解釋：']) {
+  for (const expected of ['## 重點筆記', '## 重點回顧', '## 術語', '**EMBOLISE**', '## 逐段字幕', '> Recurrence after burr hole', '解釋：']) {
     assert.ok(markdown.includes(expected), `export contains ${expected}`);
   }
 
@@ -155,7 +155,7 @@ await check('Claude run: audio streams, captions translate, cards, recap, explai
   await page.waitForTimeout(1000);
   await page.reload();
   assert.equal((await texts(page, '.seg .en')).length, 4);
-  assert.equal((await texts(page, '.card')).length, 2);
+  assert.equal((await texts(page, '.card')).length, 3, 'term card, running notes and recap all restored');
   assert.deepEqual(errors, []);
   await context.close();
 });
@@ -306,6 +306,60 @@ await check('built-in recognizer + Claude: no Soniox, every word kept once acros
   assert.equal(await page.evaluate(() => window.__recognizerLang), 'en-US');
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.meter')).visibility), 'hidden');
   assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// Three confirmed sentences, the first with a misheard phrase in it.
+function fakeSkullBaseTalk() {
+  const LINES = [
+    'You begin by locating the GSPN and then you kill the funeral home from lateral to medial along its whole length.',
+    'You do not have to expose it completely but the petrous carotid sits right underneath so stay shallow there.',
+    'Once the dura is elevated you can see V3 at the foramen ovale and the middle meningeal artery at spinosum.',
+  ];
+  const result = (transcript) => ({ isFinal: true, length: 1, 0: { transcript } });
+  let started = false;
+  window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() {
+      setTimeout(() => this.onstart?.(), 20);
+      if (started) return;
+      started = true;
+      LINES.forEach((_, i) => setTimeout(() =>
+        this.onresult?.({ resultIndex: i, results: LINES.slice(0, i + 1).map(result) }), 150 * (i + 1)));
+    }
+    stop() { setTimeout(() => this.onend?.(), 20); }
+    abort() { setTimeout(() => this.onend?.(), 20); }
+  };
+}
+
+await check('Claude only: an unsure caption is settled by what came next; running notes are written', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test' });
+  await page.addInitScript(fakeSkullBaseTalk);
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length === 3, null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelector('.seg .zh').textContent === '找到 GSPN 後，由外往內剝離 dura propria', null, { timeout: 15000 });
+  const captions = llm.requests.filter((r) => r.body.system[0].text.includes('live captions'));
+  const second = captions.filter((r) => r.body.messages[0].content.includes('<what_came_next>'));
+  assert.equal(second.length, 1, 'only the unsure caption got a second look');
+  assert.ok(second[0].body.messages[0].content.includes('funeral home'));
+  assert.ok(second[0].body.messages[0].content.split('<what_came_next>')[1].includes('petrous carotid'));
+  assert.equal(captions.length, 4, 'three captions and one second look');
+  assert.equal((await texts(page, '.seg .en'))[0].includes('funeral home'), true, 'the raw text stays visible');
+  assert.equal(await page.locator('.card.notes').count(), 0, 'no notes yet: not enough said');
+  await page.click('#toggle');
+  await page.waitForSelector('.card.notes');
+  assert.ok((await texts(page, '.card.notes .note'))[0].includes('dura propria'));
+  const notesReq = llm.requests.find((r) => r.body.system[0].text.includes('running notes'));
+  assert.ok(notesReq.body.messages[0].content.includes('foramen ovale'), 'notes are written from the transcript');
+  assert.deepEqual(errors, []);
+
+  // With the option off, no notes are requested.
+  await page.click('#open-settings');
+  await page.uncheck('#f-notes');
+  await page.click('#settings-form button[type=submit]');
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('neurolive.settings.v1')).autoNotes);
+  assert.equal(stored, false);
   await context.close();
 });
 

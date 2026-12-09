@@ -125,6 +125,8 @@ button.stop { background: transparent; border-color: var(--danger); color: var(-
 }
 .seg:last-child .zh { opacity: 1; }
 .seg .zh.pending { color: var(--muted); }
+.seg .zh.revised { animation: arrive-text 1200ms ease-out; }
+@keyframes arrive-text { from { color: var(--accent); } }
 .seg .zh.failed { color: var(--muted); font-size: calc(1rem * var(--scale)); }
 .seg .en { margin-top: 4px; font-size: calc(0.95rem * var(--scale)); color: var(--muted); }
 .seg .zh.failed + .en, .seg .zh.pending + .en { color: var(--text); font-size: calc(1.15rem * var(--scale)); }
@@ -186,6 +188,9 @@ body.hide-original .seg .zh:not(.failed):not(.pending) + .en { display: none; }
 .card .term { font-weight: 650; font-size: 1.05rem; overflow-wrap: anywhere; }
 .card .zh { margin-left: 8px; color: var(--accent); font-size: 0.95rem; }
 .card .note { margin: 4px 0 0; font-size: 0.95rem; }
+.card.notes { border-left: 3px solid var(--accent); }
+.card.notes .label { font-size: 0.8rem; letter-spacing: 0.06em; color: var(--muted); }
+.card.notes .note { white-space: pre-line; }
 .card.recap { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 .card.recap .label { font-size: 0.8rem; letter-spacing: 0.06em; color: var(--accent); }
 .card.recap .note { white-space: pre-line; }
@@ -210,6 +215,7 @@ body.no-side .jump { left: 50%; bottom: 84px; }
 
 @media (prefers-reduced-motion: reduce) {
   .card.fresh { animation: none; }
+  .seg .zh.revised { animation: none; }
   .meter i { transition: none; }
 }
 

@@ -32,7 +32,7 @@ interface Seg {
 interface Card {
   id: number;
   at: number;
-  kind: 'term' | 'recap';
+  kind: 'term' | 'recap' | 'notes';
   term: string;
   zh: string;
   note: string;
@@ -194,6 +194,8 @@ function paintCard(card: Card): void {
   if (!root) return;
   if (card.kind === 'recap') {
     root.replaceChildren(el('div', 'label', `重點回顧 ${clock(card.at).slice(0, 5)}`), el('p', 'note', card.note));
+  } else if (card.kind === 'notes') {
+    root.replaceChildren(el('div', 'label', `重點 ${clock(card.at).slice(0, 5)}`), el('p', 'note', card.note));
   } else {
     const head = el('div', '');
     head.append(el('span', 'term', card.term), el('span', 'zh', card.zh));
@@ -297,6 +299,68 @@ async function translate(seg: Seg): Promise<void> {
   }
   paintSeg(seg);
   save();
+  void revise(seg);
+}
+
+// A caption that had to guess at a misheard word, or give up on one, gets a
+// second look once the speaker's next words are in: they often settle it.
+const UNSURE = /\(\?\)|（？）|〔聽不清〕/;
+const revised = new Set<number>();
+
+async function revise(seg: Seg): Promise<void> {
+  const active = llm;
+  if (!active || seg.state !== 'done' || revised.has(seg.id) || !UNSURE.test(seg.translation)) return;
+  const index = session.segs.indexOf(seg);
+  const following = session.segs
+    .slice(index + 1, index + 3)
+    .map((s) => s.source)
+    .join(' ')
+    .trim();
+  if (!following) return; // called again when the next segment arrives
+  revised.add(seg.id);
+  const previous: Turn[] = session.segs
+    .slice(Math.max(0, index - 6), index)
+    .map((s) => ({ source: s.source, translation: s.translation }));
+  try {
+    // The first caption stays on screen until the whole second one is in.
+    const text = await active.translate(seg.source, previous, () => {}, following);
+    if (text && text !== seg.translation) {
+      seg.translation = text;
+      paintSeg(seg);
+      segViews.get(seg.id)?.zh.classList.add('revised');
+      save();
+    }
+  } catch {
+    // The first caption stands.
+  }
+}
+
+// Running notes: over a minute or two of speech the speaker's point survives
+// recognition errors that wreck single captions.
+const NOTES_MIN_CHARS = 450;
+const NOTES_MIN_GAP_MS = 75_000;
+let noteBuffer = '';
+let notesBusy = false;
+let lastNoteAt = 0;
+
+async function makeNotes(final = false): Promise<void> {
+  const active = llm;
+  if (!active || !settings.autoNotes || notesBusy) return;
+  const fresh = noteBuffer.trim();
+  if (final ? fresh.length < 200 : fresh.length < NOTES_MIN_CHARS || Date.now() - lastNoteAt < NOTES_MIN_GAP_MS) return;
+  noteBuffer = '';
+  notesBusy = true;
+  lastNoteAt = Date.now();
+  const previous = session.cards.filter((c) => c.kind === 'notes').at(-1)?.note ?? '';
+  try {
+    const text = await active.runningNotes(fresh, previous, () => {});
+    if (text && text !== '…') addCard('notes', '', '', text);
+  } catch (err) {
+    // A missed note is not worth interrupting the captions for.
+    if (isKeyProblem(err)) llmFailed('重點整理', err);
+  } finally {
+    notesBusy = false;
+  }
 }
 
 // Term cards are made from batches of transcript, not per caption: a batch
@@ -407,8 +471,12 @@ const segmenter = new Segmenter((text) => {
     return;
   }
   cardBuffer += ` ${text}`;
+  noteBuffer += ` ${text}`;
   void translate(seg);
+  const before = session.segs[session.segs.length - 2];
+  if (before) void revise(before);
   void makeCards();
+  void makeNotes();
 });
 
 // Without one, on the browser's recognizer: captions in the source language only.
@@ -569,6 +637,8 @@ async function start(): Promise<void> {
   closeBlock();
   partial = '';
   cardBuffer = '';
+  noteBuffer = '';
+  lastNoteAt = Date.now();
   // The browser's recognizer owns the microphone, so there is no level to show.
   document.body.classList.toggle('no-meter', builtIn);
   if (builtIn) {
@@ -600,6 +670,7 @@ function finishRun(): void {
   segmenter.flush();
   closeBlock();
   void makeCards(true);
+  void makeNotes(true);
   recording = null;
   mic?.stop();
   mic = null;
@@ -720,6 +791,11 @@ function buildMarkdown(): string {
   const first = session.segs[0]?.at ?? Date.now();
   const lines: string[] = [`# NeuroLive 紀錄 ${new Date(first).toLocaleString('zh-TW', { hour12: false })}`, ''];
   if (settings.talkContext.trim()) lines.push(settings.talkContext.trim(), '');
+  const notes = session.cards.filter((c) => c.kind === 'notes');
+  if (notes.length) {
+    lines.push('## 重點筆記', '');
+    for (const card of notes) lines.push(`**${clock(card.at)}**`, '', card.note, '');
+  }
   const recaps = session.cards.filter((c) => c.kind === 'recap');
   const terms = session.cards.filter((c) => c.kind === 'term');
   if (recaps.length) {
@@ -774,6 +850,7 @@ const fContext = $<HTMLTextAreaElement>('f-context');
 const fTerms = $<HTMLTextAreaElement>('f-terms');
 const fListener = $<HTMLTextAreaElement>('f-listener');
 const fCards = $<HTMLInputElement>('f-cards');
+const fNotes = $<HTMLInputElement>('f-notes');
 const fOriginal = $<HTMLInputElement>('f-original');
 
 for (const model of MODELS) fModel.append(new Option(model.label, model.id));
@@ -801,6 +878,7 @@ function openSettings(): void {
   fTerms.value = settings.customTerms;
   fListener.value = settings.listener;
   fCards.checked = settings.autoCards;
+  fNotes.checked = settings.autoNotes;
   fOriginal.checked = settings.showOriginal;
   dialog.showModal();
 }
@@ -819,6 +897,7 @@ $('settings-form').addEventListener('submit', () => {
     customTerms: fTerms.value,
     listener: fListener.value,
     autoCards: fCards.checked,
+    autoNotes: fNotes.checked,
     showOriginal: fOriginal.checked,
   };
   saveSettings(settings);
