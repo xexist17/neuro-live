@@ -93,6 +93,7 @@ button.stop { background: transparent; border-color: var(--danger); color: var(-
 dialog a { color: var(--accent); }
 .rate { color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rate.low { color: var(--warn); }
+.rate:empty { display: none; }
 .meter i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 90ms linear; }
 
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }

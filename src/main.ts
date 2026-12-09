@@ -251,7 +251,29 @@ function addSegment(source: string): Seg {
 
 function setLive(firm: string, tentative: string): void {
   liveEl.replaceChildren(el('span', 'firm', firm), document.createTextNode(tentative));
+  if (!(firm + tentative).trim()) waitingSince = 0;
+  else if (!waitingSince) waitingSince = Date.now();
   follow();
+}
+
+// Where a caption's delay came from: how long the words waited to become a
+// segment (for a pause, or for enough text), and how long Claude then took to
+// start answering. Shown for the latest caption, so a stall can be told apart.
+const lagEl = $('lag');
+/** When the oldest words not yet in a caption were first heard; 0 when there are none. */
+let waitingSince = 0;
+const cutWaits = new Map<number, number>();
+const SLOW_CUT_MS = 20_000;
+const SLOW_REPLY_MS = 8_000;
+
+function paintLag(cutMs: number | null, replyMs: number | null): void {
+  if (cutMs === null || replyMs === null) {
+    lagEl.textContent = '';
+    return;
+  }
+  const seconds = (ms: number): string => String(Math.round(ms / 1000));
+  lagEl.textContent = `延遲 ${seconds(cutMs)}＋${seconds(replyMs)} 秒`;
+  lagEl.classList.toggle('low', cutMs > SLOW_CUT_MS || replyMs > SLOW_REPLY_MS);
 }
 
 // ---------------------------------------------------------------- cards
@@ -511,8 +533,14 @@ async function translate(seg: Seg): Promise<void> {
   const previous: Turn[] = session.segs
     .slice(Math.max(0, index - 6), index)
     .map((s) => ({ source: s.source, translation: s.translation }));
+  const sent = Date.now();
+  let replied = false;
   try {
     const text = await active.translate(seg.source, previous, (soFar) => {
+      if (!replied && soFar.trim()) {
+        replied = true;
+        paintLag(cutWaits.get(seg.id) ?? 0, Date.now() - sent);
+      }
       seg.translation = soFar;
       paintSeg(seg);
       follow();
@@ -692,6 +720,9 @@ let partial = '';
 // With a Claude key: finalized text is cut into segments and each is translated by Claude.
 const segmenter = new Segmenter((text) => {
   const seg = addSegment(text);
+  cutWaits.set(seg.id, waitingSince ? Date.now() - waitingSince : 0);
+  // What is left over has been waiting since about now.
+  waitingSince = (segmenter.pending + partial).trim() ? Date.now() : 0;
   if (plainOnly) {
     seg.state = 'plain';
     paintSeg(seg);
@@ -914,6 +945,9 @@ async function start(): Promise<void> {
   plainOnly = builtIn && !llm;
   segmenter.reset();
   segmenter.patience = builtIn ? PATIENT : BRISK;
+  waitingSince = 0;
+  cutWaits.clear();
+  paintLag(null, null);
   closeBlock();
   partial = '';
   cardBuffer = '';

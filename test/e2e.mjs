@@ -822,6 +822,47 @@ for (const cumulative of [false, true]) {
   });
 }
 
+// A speaker who never pauses: one unconfirmed result that keeps growing, with no punctuation.
+function fakeNonStopSpeaker() {
+  const WORDS = Array.from({ length: 120 }, (_, i) => (i % 17 === 9 ? 'so' : `word${i}`));
+  window.__spoken = WORDS.join(' ');
+  window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() {
+      setTimeout(() => this.onstart?.(), 20);
+      for (let n = 4; n <= WORDS.length; n += 4) {
+        setTimeout(() => this.onresult?.({
+          resultIndex: 0,
+          results: { length: 1, 0: { isFinal: false, length: 1, 0: { transcript: WORDS.slice(0, n).join(' ') } } },
+        }), 100 + n * 15);
+      }
+    }
+    stop() { setTimeout(() => this.onend?.(), 20); }
+    abort() { setTimeout(() => this.onend?.(), 20); }
+  };
+}
+
+await check('built-in recognizer: a speaker who never pauses is still captioned every few sentences, and the delay is shown', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', autoPrep: false });
+  await page.addInitScript(fakeNonStopSpeaker);
+  await page.reload();
+  assert.equal(await page.isVisible('#lag'), false);
+  await page.click('#toggle');
+  // 120 words are about 830 characters: without a pause they used to wait for 320 at a time.
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length >= 4, null, { timeout: 15000 });
+  const during = await texts(page, '.seg .en');
+  assert.ok(during.every((t) => t.length <= 170), `caption lengths ${during.map((t) => t.length)}`);
+  assert.ok(during.some((t) => /^so /.test(t)), 'cut where a clause starts when there is one');
+  await page.waitForFunction(() => /^延遲 \d+＋\d+ 秒$/.test(document.querySelector('#lag').textContent), null, { timeout: 15000 });
+  await page.waitForTimeout(1200);
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  const spoken = await page.evaluate(() => window.__spoken);
+  assert.equal((await texts(page, '.seg .en')).join(' ').replace(/\s+/g, ' ').trim(), spoken, 'nothing lost or repeated');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
 await check('built-in recognizer, no keys at all: source-language captions only', async () => {
   resetMocks();
   const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '' });

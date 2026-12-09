@@ -98,7 +98,7 @@ const FATAL: Record<string, string> = {
  * leave a minute of speech untranslated, so once enough unconfirmed words pile
  * up, all but the newest few (which may still be revised) are treated as final.
  */
-const COMMIT_AT = 26;
+const COMMIT_AT = 16;
 const HOLD_BACK = 6;
 
 export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints): SttRun {
