@@ -5,6 +5,17 @@ import { DEFAULT_TERMS, parseTerms } from './glossary';
 import { runDemo } from './demo';
 import { Llm, describeLlmError, isKeyProblem, type Turn } from './llm';
 import { BRISK, PATIENT, Segmenter } from './segmenter';
+import {
+  loadIndex,
+  newSessionId,
+  readEntry,
+  removeEntry,
+  takeLegacy,
+  titleFrom,
+  writeEntry,
+  type SessionIndex,
+  type SessionMeta,
+} from './sessions';
 import { MODELS, SOURCE_LANGS, loadSettings, saveSettings, type Engine, type ModelId, type Settings } from './settings';
 import { describeSttError, startStt, type SttEvents, type SttRun } from './stt';
 
@@ -40,43 +51,82 @@ interface Card {
 }
 
 interface Session {
+  id: string;
+  /** What the listener said this talk is about; its first line names the session. */
+  context: string;
+  at: number;
   segs: Seg[];
   cards: Card[];
 }
 
-const SESSION_KEY = 'neurolive.session.v1';
+let settings: Settings = loadSettings();
+
+function blankSession(context: string): Session {
+  return { id: newSessionId(), context, at: Date.now(), segs: [], cards: [] };
+}
+
+function metaOf(s: Session): SessionMeta {
+  return { id: s.id, title: titleFrom(s.context), at: s.segs[0]?.at ?? s.at, count: s.segs.length };
+}
+
+function asSession(saved: unknown): Session | null {
+  const s = saved as Partial<Session> | null;
+  if (!s || !Array.isArray(s.segs) || !Array.isArray(s.cards)) return null;
+  // A translation that was in flight when the page closed will never arrive.
+  for (const seg of s.segs) if (seg.state === 'pending') seg.state = 'failed';
+  return {
+    id: typeof s.id === 'string' ? s.id : newSessionId(),
+    context: typeof s.context === 'string' ? s.context : settings.talkContext,
+    at: typeof s.at === 'number' ? s.at : (s.segs[0]?.at ?? Date.now()),
+    segs: s.segs,
+    cards: s.cards,
+  };
+}
+
+let index: SessionIndex = loadIndex() ?? { current: '', list: [] };
 
 function loadSession(): Session {
-  try {
-    const saved = JSON.parse(localStorage.getItem(SESSION_KEY) ?? 'null') as Session | null;
-    if (saved && Array.isArray(saved.segs) && Array.isArray(saved.cards)) {
-      // A translation that was in flight when the page closed will never arrive.
-      for (const seg of saved.segs) if (seg.state === 'pending') seg.state = 'failed';
-      return saved;
-    }
-  } catch {
-    // Unreadable storage: start clean.
-  }
-  return { segs: [], cards: [] };
+  const current = asSession(readEntry(index.current));
+  if (current) return current;
+  // First run of this version: carry over what the single-session version left.
+  const carried = asSession(takeLegacy()) ?? blankSession(settings.talkContext);
+  index = { current: carried.id, list: [metaOf(carried), ...index.list.filter((m) => m.id !== carried.id)] };
+  writeEntry(carried.id, carried, index);
+  return carried;
 }
 
-let settings: Settings = loadSettings();
 let session: Session = loadSession();
 let isDemo = false;
-let nextId = Math.max(0, ...session.segs.map((s) => s.id), ...session.cards.map((c) => c.id)) + 1;
+let nextId = 1;
+function resumeIds(): void {
+  nextId = Math.max(0, ...session.segs.map((s) => s.id), ...session.cards.map((c) => c.id)) + 1;
+}
+resumeIds();
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let storageFullWarned = false;
+
+function saveNow(): void {
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = null;
+  if (isDemo) return;
+  const meta = metaOf(session);
+  index.current = session.id;
+  index.list = index.list.some((m) => m.id === session.id)
+    ? index.list.map((m) => (m.id === session.id ? meta : m))
+    : [meta, ...index.list];
+  if (!writeEntry(session.id, session, index) && !storageFullWarned) {
+    storageFullWarned = true;
+    // The transcript stays on screen and can still be exported.
+    showNotice('瀏覽器的儲存空間滿了，這一場之後的內容不會被存下來。請先匯出，再到「場次」刪除舊的場次。');
+  }
+}
+
 function save(): void {
   if (isDemo || saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    try {
-      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
-    } catch {
-      // Storage full or unavailable; the transcript stays on screen and can still be exported.
-    }
-  }, 800);
+  saveTimer = setTimeout(saveNow, 800);
 }
+addEventListener('pagehide', saveNow);
 
 // ---------------------------------------------------------------- elements
 
@@ -244,16 +294,15 @@ function renderAll(): void {
   follow();
 }
 
+/** Empties the session on screen; it keeps its place in the list. */
 function resetSession(): void {
-  session = { segs: [], cards: [] };
+  session.segs = [];
+  session.cards = [];
   isDemo = false;
   cardBuffer = '';
+  noteBuffer = '';
   renderAll();
-  try {
-    localStorage.removeItem(SESSION_KEY);
-  } catch {
-    // Nothing to remove.
-  }
+  saveNow();
 }
 
 // ---------------------------------------------------------------- language model
@@ -857,8 +906,10 @@ $('demo').addEventListener('click', () => {
 
 function buildMarkdown(): string {
   const first = session.segs[0]?.at ?? Date.now();
-  const lines: string[] = [`# NeuroLive 紀錄 ${new Date(first).toLocaleString('zh-TW', { hour12: false })}`, ''];
-  if (settings.talkContext.trim()) lines.push(settings.talkContext.trim(), '');
+  const when = new Date(first).toLocaleString('zh-TW', { hour12: false });
+  const lines: string[] = [`# ${titleFrom(session.context) || 'NeuroLive 紀錄'}`, '', when, ''];
+  const about = session.context.trim().split('\n').slice(1).join('\n').trim();
+  if (about) lines.push(about, '');
   const notes = session.cards.filter((c) => c.kind === 'notes');
   if (notes.length) {
     lines.push('## 重點筆記', '');
@@ -974,18 +1025,124 @@ $('settings-form').addEventListener('submit', () => {
     showOriginal: fOriginal.checked,
   };
   saveSettings(settings);
+  if (!isDemo && session.context !== settings.talkContext) {
+    session.context = settings.talkContext;
+    saveNow();
+    paintSessionTitle();
+  }
   applySettings();
   if (running) showNotice('新的設定會在下次開始聆聽時生效。');
 });
 $('clear').addEventListener('click', () => {
   if (running) {
     showNotice('請先停止聆聽再清空。');
-  } else if (confirm('清空目前畫面上的字幕、術語卡與重點回顧？這個動作無法復原。')) {
+  } else if (confirm('清空這一場的字幕、術語卡與重點？其他場次不受影響。這個動作無法復原。')) {
     stopDemo();
     resetSession();
   }
   dialog.close();
 });
+
+// ---------------------------------------------------------------- sessions
+
+const sessionsDialog = $<HTMLDialogElement>('sessions');
+const sList = $('s-list');
+const sContext = $<HTMLTextAreaElement>('s-context');
+const sessionTitle = $('session-title');
+
+function paintSessionTitle(): void {
+  sessionTitle.textContent = isDemo ? '' : titleFrom(session.context);
+}
+
+function show(next: Session): void {
+  stopDemo();
+  isDemo = false;
+  session = next;
+  resumeIds();
+  cardBuffer = '';
+  noteBuffer = '';
+  // The talk description belongs to the session; settings hold the one in use.
+  settings = { ...settings, talkContext: session.context };
+  saveSettings(settings);
+  hideNotice();
+  renderAll();
+  saveNow();
+  paintSessionTitle();
+}
+
+function startNewSession(context: string): void {
+  saveNow();
+  const empty = !session.segs.length && !session.cards.length;
+  // An untouched session is reused, so pressing "new" twice leaves no blank entries behind.
+  show(empty ? { ...session, context, at: Date.now() } : blankSession(context));
+}
+
+function openSession(id: string): void {
+  if (id === session.id) return;
+  saveNow();
+  const found = asSession(readEntry(id));
+  if (found) show(found);
+  else showNotice('這個場次讀不出來。');
+}
+
+function deleteSession(id: string): void {
+  index.list = index.list.filter((m) => m.id !== id);
+  removeEntry(id, index);
+  if (id !== session.id) return;
+  const next = index.list[0] ? asSession(readEntry(index.list[0].id)) : null;
+  show(next ?? blankSession(''));
+}
+
+function paintSessionList(): void {
+  sList.replaceChildren();
+  for (const meta of index.list) {
+    const row = el('li', meta.id === session.id ? 'current' : '');
+    const open = el('button', 'open');
+    open.setAttribute('type', 'button');
+    const when = new Date(meta.at).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+    open.append(
+      el('span', 'name', meta.title || '未命名的場次'),
+      el('span', 'meta', `${when} · ${meta.count} 段${meta.id === session.id ? ' · 目前' : ''}`),
+    );
+    open.addEventListener('click', () => {
+      openSession(meta.id);
+      sessionsDialog.close();
+    });
+    const remove = el('button', 'danger', '刪除');
+    remove.setAttribute('type', 'button');
+    remove.setAttribute('aria-label', `刪除「${meta.title || '未命名的場次'}」`);
+    remove.addEventListener('click', () => {
+      if (!confirm(`刪除「${meta.title || '未命名的場次'}」？裡面的字幕和重點會一起刪掉，無法復原。`)) return;
+      deleteSession(meta.id);
+      paintSessionList();
+    });
+    row.append(open, remove);
+    sList.append(row);
+  }
+}
+
+$('open-sessions').addEventListener('click', () => {
+  if (running) {
+    showNotice('請先停止聆聽，再開新的一場或切換場次。');
+    return;
+  }
+  if (isDemo) {
+    // The demo is not a session; put the real one back before listing them.
+    stopDemo();
+    resetSession();
+  } else {
+    saveNow();
+  }
+  sContext.value = '';
+  paintSessionList();
+  sessionsDialog.showModal();
+});
+$('s-new').addEventListener('click', () => {
+  startNewSession(sContext.value);
+  sessionsDialog.close();
+});
+$('s-close').addEventListener('click', () => sessionsDialog.close());
+paintSessionTitle();
 
 function scaleFont(step: number): void {
   settings.fontScale = Math.round(Math.max(0.7, Math.min(1.8, settings.fontScale + step)) * 10) / 10;

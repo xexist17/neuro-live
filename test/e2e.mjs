@@ -237,7 +237,11 @@ await check('first run: start opens settings; saved settings persist; demo plays
   assert.equal((await texts(page, '.card.term')).length, 2);
   assert.equal(stt.state.config, null);
   assert.equal(llm.requests.length, 0);
-  assert.equal(await page.evaluate(() => localStorage.getItem('neurolive.session.v1')), null, 'demo is not saved');
+  const kept = await page.evaluate(() => {
+    const index = JSON.parse(localStorage.getItem('neurolive.sessions.v1'));
+    return JSON.parse(localStorage.getItem(`neurolive.session.${index.current}`)).segs.length;
+  });
+  assert.equal(kept, 0, 'demo is not saved');
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/demo-landscape.png` });
   await page.click('#larger');
   await page.click('#larger');
@@ -360,6 +364,113 @@ await check('Claude only: an unsure caption is settled by what came next; runnin
   await page.click('#settings-form button[type=submit]');
   const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('neurolive.settings.v1')).autoNotes);
   assert.equal(stored, false);
+  await context.close();
+});
+
+// Says one numbered sentence each time listening starts.
+function fakeOneLinePerRun() {
+  let runs = 0;
+  window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() {
+      const n = ++runs;
+      setTimeout(() => this.onstart?.(), 20);
+      setTimeout(() => this.onresult?.({ resultIndex: 0, results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript: `This is what the speaker said in talk number ${n}, about the approach and its landmarks in some detail.` } } } }), 80);
+    }
+    stop() { setTimeout(() => this.onend?.(), 20); }
+    abort() { setTimeout(() => this.onend?.(), 20); }
+  };
+}
+
+await check('sessions: a new one per talk; earlier ones stay, reopen, export and delete', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '', talkContext: 'Kawase approach\nDr. A' });
+  await page.addInitScript(fakeOneLinePerRun);
+  await page.reload();
+  const listen = async (n) => {
+    await page.click('#toggle');
+    await page.waitForFunction((k) => document.querySelector('#segments').textContent.includes(`talk number ${k},`), n, { timeout: 15000 });
+    await page.click('#toggle');
+    await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  };
+  assert.equal(await page.textContent('#session-title'), 'Kawase approach');
+  await listen(1);
+
+  // While listening, sessions cannot be switched.
+  await page.click('#toggle');
+  await page.click('#open-sessions');
+  assert.equal(await page.isVisible('#sessions'), false);
+  assert.match(await page.textContent('#notice-text'), /先停止聆聽/);
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  assert.equal(await page.locator('.seg').count(), 2, 'the second run added to the same session');
+
+  // A new session starts empty and takes its name and context from what was typed.
+  await page.click('#open-sessions');
+  assert.equal(await page.locator('#s-list li').count(), 1);
+  await page.fill('#s-context', 'Far lateral approach\nDr. B');
+  await page.click('#s-new');
+  assert.equal(await page.locator('.seg').count(), 0);
+  assert.equal(await page.textContent('#session-title'), 'Far lateral approach');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('neurolive.settings.v1')).talkContext), 'Far lateral approach\nDr. B');
+  await listen(3);
+  assert.equal(await page.locator('.seg').count(), 1);
+
+  // Pressing "new" on an untouched session does not pile up blank ones.
+  await page.click('#open-sessions');
+  await page.click('#s-new');
+  await page.click('#open-sessions');
+  await page.click('#s-new');
+  await page.click('#open-sessions');
+  assert.deepEqual(await texts(page, '#s-list .name'), ['未命名的場次', 'Far lateral approach', 'Kawase approach']);
+  assert.match((await texts(page, '#s-list .meta'))[2], /2 段/);
+
+  // Reopen the first talk: its captions and its context come back.
+  await page.click('#s-list li:nth-child(3) .open');
+  assert.equal(await page.isVisible('#sessions'), false);
+  assert.equal(await page.locator('.seg').count(), 2);
+  assert.ok((await texts(page, '.seg .en'))[0].includes('talk number 1,'));
+  assert.equal(await page.textContent('#session-title'), 'Kawase approach');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('neurolive.settings.v1')).talkContext), 'Kawase approach\nDr. A');
+  const [download] = await Promise.all([page.waitForEvent('download'), page.click('#export')]);
+  const markdown = await readFile(await download.path(), 'utf8');
+  assert.ok(markdown.startsWith('# Kawase approach\n'), 'the export is titled after the session');
+  assert.ok(markdown.includes('Dr. A') && markdown.includes('talk number 1,') && !markdown.includes('talk number 3,'));
+
+  // It is still the open session after a reload.
+  await page.reload();
+  assert.equal(await page.locator('.seg').count(), 2);
+  assert.equal(await page.textContent('#session-title'), 'Kawase approach');
+
+  // Deleting the open session moves to another one; the rest are untouched.
+  page.on('dialog', (d) => d.accept());
+  await page.click('#open-sessions');
+  await page.click('#s-list li.current button.danger');
+  assert.deepEqual(await texts(page, '#s-list .name'), ['未命名的場次', 'Far lateral approach']);
+  await page.click('#s-list li:nth-child(2) .open');
+  assert.ok((await texts(page, '.seg .en'))[0].includes('talk number 3,'));
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('neurolive.session.')).length), 2);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('sessions: the single session of an earlier version is carried over', async () => {
+  const context = await browser.newContext({ viewport: { width: 1180, height: 820 } });
+  await context.addInitScript(() => {
+    if (localStorage.getItem('neurolive.sessions.v1')) return;
+    localStorage.setItem('neurolive.settings.v1', JSON.stringify({ engine: 'browser', talkContext: 'Old talk' }));
+    localStorage.setItem('neurolive.session.v1', JSON.stringify({
+      segs: [{ id: 1, at: 1765000000000, source: 'An older caption.', translation: '舊的字幕', state: 'done' }],
+      cards: [{ id: 2, at: 1765000001000, kind: 'term', term: 'GSPN', zh: '岩大淺神經', note: '定位用' }],
+    }));
+  });
+  const page = await context.newPage();
+  await page.goto(site.url);
+  assert.deepEqual(await texts(page, '.seg .zh'), ['舊的字幕']);
+  assert.deepEqual(await texts(page, '.card.term .term'), ['GSPN']);
+  assert.equal(await page.textContent('#session-title'), 'Old talk');
+  assert.equal(await page.evaluate(() => localStorage.getItem('neurolive.session.v1')), null);
+  await page.click('#open-sessions');
+  assert.deepEqual(await texts(page, '#s-list .name'), ['Old talk']);
   await context.close();
 });
 

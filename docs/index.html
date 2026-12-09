@@ -25,12 +25,14 @@
     <span id="status-text">待機</span>
     <span class="timer" id="timer">00:00</span>
     <span class="meter" title="收音音量"><i id="level"></i></span>
+    <span class="session-title" id="session-title"></span>
     <span class="rate" id="rate" title="過去一分鐘辨識到的字數。一般演講每分鐘約 120–160 個英文字"></span>
   </div>
   <div class="actions">
     <button type="button" id="recap">剛剛講了什麼</button>
     <button type="button" id="smaller" aria-label="縮小字體">A−</button>
     <button type="button" id="larger" aria-label="放大字體">A＋</button>
+    <button type="button" id="open-sessions">場次</button>
     <button type="button" id="export">匯出</button>
     <button type="button" id="open-settings">設定</button>
     <button type="button" id="toggle" class="primary">開始聆聽</button>
@@ -121,10 +123,31 @@
     <p class="fine">API key 只存在這台裝置的瀏覽器裡，只會傳給 Soniox 與 Anthropic。聆聽時的聲音與文字會送到所用的服務處理；選「瀏覽器內建」時，聲音由瀏覽器處理，可能會送到 Apple。</p>
 
     <div class="dialog-actions">
-      <button type="button" id="clear" class="danger">清空本次紀錄</button>
+      <button type="button" id="clear" class="danger">清空這一場</button>
       <span class="spacer"></span>
       <button type="button" id="cancel-settings">取消</button>
       <button type="submit" class="primary">儲存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="sessions">
+  <form method="dialog">
+    <h2>場次</h2>
+    <label>
+      <span>開新的一場</span>
+      <textarea id="s-context" rows="2" placeholder="這一場的講題或摘要（選填）。第一行會當作場次名稱，辨識與翻譯也會參考"></textarea>
+      <small>目前這一場會留在下面的清單裡，之後可以再打開或匯出。API key、名詞表等設定不變。</small>
+    </label>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" id="s-new" class="primary">開新的一場</button>
+    </div>
+    <h3>已儲存的場次</h3>
+    <ul id="s-list" class="session-list"></ul>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" id="s-close">關閉</button>
     </div>
   </form>
 </dialog>
