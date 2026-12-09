@@ -16,6 +16,16 @@ export interface Turn {
   translation: string;
 }
 
+/** What was worked out about a talk from its description, before it started. */
+export interface Prep {
+  /** The description this was prepared from, to tell when it has gone stale. */
+  context: string;
+  /** Specialist vocabulary the speaker is likely to use, most likely first. */
+  terms: string[];
+  /** How a talk like this usually runs. */
+  outline: string;
+}
+
 export class RefusalError extends Error {
   constructor() {
     super('模型拒絕處理這段內容');
@@ -40,7 +50,7 @@ function tuning(model: ModelId): Partial<StreamParams> {
   };
 }
 
-function sessionNotes(settings: Settings): string {
+function sessionNotes(settings: Settings, prep: Prep | null): string {
   const parts: string[] = [];
   if (settings.talkContext.trim()) {
     parts.push(`About this session (provided by the listener):\n${settings.talkContext.trim()}`);
@@ -48,6 +58,16 @@ function sessionNotes(settings: Settings): string {
   const terms = parseTerms(settings.customTerms);
   if (terms.length) {
     parts.push(`Terms the listener expects to come up, spelled correctly:\n${terms.join(', ')}`);
+  }
+  if (prep?.terms.length) {
+    parts.push(
+      `Vocabulary prepared for this particular talk from its description, before it started. These are the terms most likely to be behind a misheard word in this session, so check a puzzling phrase against them first. They are a prediction, not a record of what was said:\n${prep.terms.join(', ')}`,
+    );
+  }
+  if (prep?.outline) {
+    parts.push(
+      `How a talk on this subject usually runs, also prepared beforehand. Use it to work out where the speaker is and what is likely to come next when the recording is unclear. The speaker may depart from it, and what they actually say always takes precedence:\n${prep.outline}`,
+    );
   }
   return parts.length ? `\n\n${parts.join('\n\n')}` : '';
 }
@@ -90,6 +110,25 @@ const NOTES_TASK = `Your job here is running notes. Every minute or two the app 
 Write one to three short bullets saying what the speaker covered in the new stretch: the step being performed, the landmarks and structures named, the pitfall being warned about, any numbers. Each bullet is one line that can be taken in at a glance. Do not restate the previous notes. Where the transcript is garbled, give your best reading from context and put (?) after it. Start each bullet with "• " on its own line and reply with the bullets only. If the stretch has nothing of substance (housekeeping, audience chatter, or only garbled text), reply with "…".`;
 
 const EXPLAIN_TASK = `Your job here is to explain one passage. The listener tapped a caption they did not fully follow. You are given that passage and the transcript around it. In two to four sentences, explain what the speaker means: the clinical point being made and any background needed to follow it. Do not simply translate it again, since they have already read the translation. Reply with the explanation only.`;
+
+const PREP_TASK = `Your job here is preparation, before the talk starts. The listener has typed in what the coming session is about; it is given below. Think through what a speaker giving this talk to an audience of neurosurgeons would actually say, and write down two things the app will use while listening.
+
+"terms": the specialist vocabulary the speaker is likely to use, 60 to 120 entries, the most likely first. The list is handed to the speech recognizer so that it expects these words, and is used afterwards to match misheard words against. Cover what belongs to this subject: the anatomy and landmarks met along the route of the operation or relevant to the disease, the approach with its steps and variants, instruments, devices and materials, classifications and grading scales, named trials and studies, eponyms, the surgeons whose names are attached to the techniques, complications, and any names in the description itself. Write each term as it is spoken and as a paper would spell it, five words at most, with no explanation. When speakers use both an abbreviation and the full name, give both as separate entries. Leave out everyday medical words that any recognizer knows ("tumor", "artery", "patient"); a term earns its place by being something a general-purpose recognizer would get wrong. A term from the vocabulary list above belongs here too when it is central to this talk, because this list is given priority.
+
+"outline": four to eight short lines in English on how a talk like this usually runs: the order of the steps of the operation or of the argument, the landmarks met at each step, the pitfalls speakers warn about, the figures usually quoted. It is used later to infer what was said where the recording is unclear, so be specific, and keep to what is standard teaching rather than inventing data. When the description covers a whole programme rather than one talk, cover its range. When it is too thin to support an outline, say only what can be said.`;
+
+const PREP_SCHEMA = {
+  type: 'object',
+  properties: {
+    terms: { type: 'array', items: { type: 'string' } },
+    outline: { type: 'string' },
+  },
+  required: ['terms', 'outline'],
+  additionalProperties: false,
+};
+
+/** More than the recognizers and the prompt can make use of is not kept. */
+const PREP_TERMS_MAX = 150;
 
 const CARDS_SCHEMA = {
   type: 'object',
@@ -137,7 +176,8 @@ export function describeLlmError(err: unknown): string {
 export class Llm {
   private readonly client: Anthropic;
   private readonly model: ModelId;
-  private readonly notes: string;
+  private readonly settings: Settings;
+  private notes: string;
   private readonly listener: string;
 
   /** Called with what each request cost, in US dollars. */
@@ -154,7 +194,8 @@ export class Llm {
       ...(baseURL ? { baseURL } : {}),
     });
     this.model = settings.model;
-    this.notes = sessionNotes(settings);
+    this.settings = settings;
+    this.notes = sessionNotes(settings, null);
     this.listener = settings.listener.trim();
   }
 
@@ -162,9 +203,16 @@ export class Llm {
     task: string,
     user: string,
     maxTokens: number,
-    extra: { onText?: (soFar: string) => void; signal?: AbortSignal; schema?: Record<string, unknown> } = {},
+    extra: {
+      onText?: (soFar: string) => void;
+      signal?: AbortSignal;
+      schema?: Record<string, unknown>;
+      /** Worth thinking over, and nobody is waiting on it word by word. */
+      unhurried?: boolean;
+    } = {},
   ): Promise<string> {
     const base = tuning(this.model);
+    const effort = extra.unhurried && this.model !== 'claude-haiku-5-5' ? { effort: 'medium' as const } : {};
     const stream = this.client.beta.messages.stream(
       {
         model: this.model,
@@ -177,6 +225,7 @@ export class Llm {
         ...base,
         output_config: {
           ...base.output_config,
+          ...effort,
           ...(extra.schema ? { format: { type: 'json_schema' as const, schema: extra.schema } } : {}),
         },
       },
@@ -193,6 +242,27 @@ export class Llm {
       .map((block) => (block.type === 'text' ? block.text : ''))
       .join('')
       .trim();
+  }
+
+  /** Makes every later request carry what was prepared for this talk. */
+  usePrep(prep: Prep | null): void {
+    this.notes = sessionNotes(this.settings, prep);
+  }
+
+  /** Works out, from the talk's description, the vocabulary to expect and how the talk will run. */
+  async prepare(context: string, signal?: AbortSignal): Promise<Prep> {
+    const text = await this.run(PREP_TASK, `<talk_description>\n${context}\n</talk_description>`, 12000, {
+      schema: PREP_SCHEMA,
+      unhurried: true,
+      signal,
+    });
+    const parsed = JSON.parse(text) as { terms?: unknown; outline?: unknown };
+    const terms = Array.isArray(parsed.terms) ? parsed.terms.filter((t): t is string => typeof t === 'string') : [];
+    return {
+      context,
+      terms: parseTerms(terms.join('\n')).slice(0, PREP_TERMS_MAX),
+      outline: typeof parsed.outline === 'string' ? parsed.outline.trim() : '',
+    };
   }
 
   /** Translate one caption segment; `onText` receives the translation as it streams. */

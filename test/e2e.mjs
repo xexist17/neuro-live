@@ -661,6 +661,126 @@ for (const refuses of [false, true]) {
   });
 }
 
+const systemOf = (request) => request.body.system.map((b) => b.text).join('\n');
+const prepRequests = () => llm.requests.filter((r) => systemOf(r).includes('Your job here is preparation'));
+
+await check('talk preparation: entering the topic has Claude prepare its vocabulary and outline, once, and captions use them', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', model: 'claude-opus-5-5' });
+  await page.addInitScript(fakeSkullBaseTalk);
+  await page.reload();
+  assert.equal(await page.isVisible('#prep'), false);
+  await page.click('#open-settings');
+  assert.equal(await page.isChecked('#f-prep'), true);
+  assert.equal(await page.isVisible('#prep-box'), false);
+  await page.fill('#f-context', 'Anterior petrosectomy\nDr. A');
+  await page.click('#settings-form button[type=submit]');
+  await page.waitForFunction(() => document.querySelector('#prep').textContent === '已預備 5 詞', null, { timeout: 15000 });
+
+  const asked = prepRequests();
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].body.messages[0].content, /<talk_description>\nAnterior petrosectomy\nDr\. A\n<\/talk_description>/);
+  assert.equal(asked[0].body.output_config.effort, 'medium', 'given more thought than a caption');
+  assert.equal(asked[0].body.output_config.format.type, 'json_schema');
+
+  // What was prepared can be read in settings.
+  await page.click('#open-settings');
+  assert.equal(await page.isVisible('#prep-box'), true);
+  assert.match(await page.textContent('#prep-summary'), /5 個/);
+  assert.match(await page.textContent('#prep-terms'), /Kawase triangle、GSPN、arcuate eminence、Dr\. Prepared/);
+  await page.click('#prep-summary');
+  assert.match(await page.textContent('#prep-outline'), /Drill the petrous apex/);
+  await page.click('#cancel-settings');
+
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg .zh:not(.pending)').length === 3, null, { timeout: 15000 });
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  const captions = llm.requests.filter((r) => systemOf(r).includes('live captions'));
+  assert.ok(captions.length >= 3);
+  for (const request of captions) {
+    assert.match(systemOf(request), /Vocabulary prepared for this particular talk[^\n]*\nKawase triangle, GSPN, arcuate eminence, Dr\. Prepared/);
+    assert.match(systemOf(request), /How a talk on this subject usually runs[^\n]*\nTalk on Anterior petrosectomy/);
+  }
+  assert.equal(prepRequests().length, 1, 'listening does not prepare the same talk again');
+
+  // Kept with the session; a changed topic is prepared afresh, a new session too.
+  await page.reload();
+  assert.equal(await page.textContent('#prep'), '已預備 5 詞');
+  await page.click('#open-settings');
+  await page.fill('#f-context', 'Retrosigmoid approach');
+  await page.click('#settings-form button[type=submit]');
+  await page.waitForFunction(() => document.querySelector('#prep').textContent === '已預備 5 詞', null, { timeout: 15000 });
+  assert.equal(prepRequests().length, 2);
+  assert.match(prepRequests()[1].body.messages[0].content, /Retrosigmoid approach/);
+  await page.click('#open-sessions');
+  await page.fill('#s-context', 'Far lateral approach');
+  await page.click('#s-new');
+  await page.waitForFunction(() => document.querySelector('#prep').textContent === '已預備 5 詞', null, { timeout: 15000 });
+  assert.equal(prepRequests().length, 3);
+  assert.match(prepRequests()[2].body.messages[0].content, /Far lateral approach/);
+  assert.match(await page.evaluate(() => {
+    const index = JSON.parse(localStorage.getItem('neurolive.sessions.v1'));
+    return JSON.parse(localStorage.getItem(`neurolive.session.${index.current}`)).prep.terms.join('|');
+  }), /Far lateral approach/);
+
+  // Switched off: nothing is sent, and what was prepared for another topic is not used.
+  await page.click('#open-settings');
+  await page.uncheck('#f-prep');
+  await page.fill('#f-context', 'Something else entirely');
+  await page.click('#settings-form button[type=submit]');
+  await page.waitForTimeout(500);
+  assert.equal(prepRequests().length, 3);
+  assert.equal(await page.isVisible('#prep'), false);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('talk preparation: the prepared terms prime the recognizers that take hints, ahead of the built-in list', async () => {
+  // On-device recognizer: started straight away, so listening waits for the preparation.
+  resetMocks();
+  const local = await open({ engine: 'local', sonioxKey: '', anthropicKey: 'claude-test', customTerms: 'Dr. Fukushima', talkContext: 'Kawase approach' });
+  await local.page.addInitScript(fakeLocalRecognizer, false);
+  await local.page.reload();
+  await local.page.click('#toggle');
+  await local.page.waitForFunction(() => document.querySelector('#segments').textContent.includes('Kawase triangle'), null, { timeout: 15000 });
+  const phrases = (await local.page.evaluate(() => window.__local)).sessions[0].phrases;
+  assert.deepEqual(phrases.slice(0, 6), ['Dr. Fukushima:7', 'Kawase triangle:7', 'GSPN:7', 'arcuate eminence:7', 'Dr. Prepared:7', 'Kawase approach:7']);
+  assert.ok(!phrases.includes('GSPN:3'), 'a term is not given twice');
+  assert.ok(phrases.includes('dura propria:3'));
+  assert.ok(phrases.length <= 250);
+  assert.equal(prepRequests().length, 1);
+  await local.page.click('#toggle');
+  await local.page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  assert.deepEqual(local.errors, []);
+  await local.context.close();
+
+  // Soniox: after the listener's own terms, before the built-in ones.
+  resetMocks();
+  const soniox = await open({ sonioxKey: 'soniox-test', anthropicKey: 'claude-test', customTerms: 'Dr. Fukushima', talkContext: 'Kawase approach' });
+  await soniox.page.click('#toggle');
+  await soniox.page.waitForFunction(() => document.querySelectorAll('.seg .zh:not(.pending)').length >= 1, null, { timeout: 15000 });
+  const terms = stt.state.config.context.terms;
+  assert.deepEqual(terms.slice(0, 6), ['Dr. Fukushima', 'Kawase triangle', 'GSPN', 'arcuate eminence', 'Dr. Prepared', 'Kawase approach']);
+  assert.equal(terms.filter((t) => t === 'GSPN').length, 1);
+  assert.ok(terms.join(', ').length + (stt.state.config.context.text ?? '').length <= 8000);
+  await soniox.page.click('#toggle');
+  await soniox.page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  assert.deepEqual(soniox.errors, []);
+  await soniox.context.close();
+
+  // No Claude key: nothing to prepare with, and nothing breaks.
+  resetMocks();
+  const bare = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '', talkContext: 'Kawase approach' });
+  await bare.page.addInitScript(fakeSkullBaseTalk);
+  await bare.page.reload();
+  await bare.page.click('#toggle');
+  await bare.page.waitForFunction(() => document.querySelectorAll('.seg').length === 3, null, { timeout: 15000 });
+  assert.equal(llm.requests.length, 0);
+  assert.equal(await bare.page.isVisible('#prep'), false);
+  await bare.context.close();
+});
+
 // Recognizers disagree on how results are numbered. One reuses slot 0 for every
 // utterance; another keeps one slot whose text grows for the whole session.
 function fakeSlotReuse(cumulative) {

@@ -83,6 +83,12 @@ button.stop { background: transparent; border-color: var(--danger); color: var(-
 .session-title:empty { display: none; }
 .spend { color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .spend.low { color: var(--warn); }
+.prep { color: var(--muted); font-size: 0.85rem; white-space: nowrap; }
+.prep:empty { display: none; }
+.prep-box { font-size: 0.85rem; color: var(--muted); }
+.prep-box summary { cursor: pointer; }
+.prep-box p { margin: 8px 0 0; line-height: 1.6; max-height: 9em; overflow: auto; }
+.prep-box .outline { white-space: pre-wrap; }
 .spend:empty { display: none; }
 dialog a { color: var(--accent); }
 .rate { color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }

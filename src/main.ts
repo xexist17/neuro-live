@@ -3,7 +3,7 @@ import { LectureMic } from './audio';
 import { browserSttAvailable, localSttSupported, prepareLocalStt, startBrowserStt } from './browser-stt';
 import { DEFAULT_TERMS, parseTerms } from './glossary';
 import { runDemo } from './demo';
-import { Llm, describeLlmError, isKeyProblem, isOutOfCredit, type Turn } from './llm';
+import { Llm, describeLlmError, isKeyProblem, isOutOfCredit, type Prep, type Turn } from './llm';
 import { BRISK, PATIENT, Segmenter } from './segmenter';
 import {
   loadIndex,
@@ -60,6 +60,8 @@ interface Session {
   cards: Card[];
   /** What this session has cost in Claude API calls, in US dollars. */
   cost?: number;
+  /** Vocabulary and outline worked out from `context` before listening. */
+  prep?: Prep;
 }
 
 let settings: Settings = loadSettings();
@@ -70,6 +72,16 @@ function blankSession(context: string): Session {
 
 function metaOf(s: Session): SessionMeta {
   return { id: s.id, title: titleFrom(s.context), at: s.segs[0]?.at ?? s.at, count: s.segs.length, cost: s.cost ?? 0 };
+}
+
+function asPrep(saved: unknown): Prep | undefined {
+  const p = saved as Partial<Prep> | null;
+  if (!p || typeof p.context !== 'string' || !Array.isArray(p.terms)) return undefined;
+  return {
+    context: p.context,
+    terms: p.terms.filter((t): t is string => typeof t === 'string'),
+    outline: typeof p.outline === 'string' ? p.outline : '',
+  };
 }
 
 function asSession(saved: unknown): Session | null {
@@ -84,6 +96,7 @@ function asSession(saved: unknown): Session | null {
     segs: s.segs,
     cards: s.cards,
     cost: Number(s.cost) || 0,
+    prep: asPrep(s.prep),
   };
 }
 
@@ -382,6 +395,7 @@ function makeLlm(): Llm | null {
   if (!settings.anthropicKey.trim() || limitReached()) return null;
   const made = new Llm(settings, DEV_LLM);
   made.onCost = spent;
+  made.usePrep(currentPrep());
   return made;
 }
 
@@ -394,6 +408,84 @@ function noLlmMessage(feature: string): string {
 function engine(): Llm | null {
   if (llm) return llm;
   return makeLlm();
+}
+
+// ---------------------------------------------------------------- talk preparation
+
+// Once the listener has said what a talk is about, Claude works out the
+// vocabulary to expect and how the talk will run. The recognizers that accept
+// hints are primed with the terms, and every later request carries both.
+
+const prepEl = $('prep');
+interface PrepJob {
+  context: string;
+  abort: AbortController;
+  done: Promise<void>;
+}
+let prepJob: PrepJob | null = null;
+/** How long starting to listen waits for a preparation that is still running. */
+const PREP_WAIT_MS = 12_000;
+
+/** What was prepared for this session, unless its description has changed since. */
+function currentPrep(): Prep | null {
+  return session.prep && session.prep.context === session.context.trim() ? session.prep : null;
+}
+
+function paintPrep(): void {
+  const prep = isDemo ? null : currentPrep();
+  prepEl.textContent = prepJob ? '預備詞彙中…' : prep ? `已預備 ${prep.terms.length} 詞` : '';
+}
+
+/** Gives up on a preparation whose talk is no longer the one on screen. */
+function dropStalePrep(): void {
+  if (prepJob && prepJob.context !== session.context.trim()) {
+    prepJob.abort.abort();
+    prepJob = null;
+  }
+  paintPrep();
+}
+
+function ensurePrep(): void {
+  dropStalePrep();
+  const context = session.context.trim();
+  if (isDemo || !settings.autoPrep || !context || currentPrep() || prepJob) return;
+  const worker = engine();
+  if (!worker) return;
+  const abort = new AbortController();
+  const target = session.id;
+  const job: PrepJob = { context, abort, done: Promise.resolve() };
+  job.done = worker.prepare(context, abort.signal).then(
+    (prep) => {
+      if (prepJob !== job) return;
+      prepJob = null;
+      if (session.id === target && session.context.trim() === context) {
+        session.prep = prep;
+        llm?.usePrep(prep);
+        saveNow();
+      }
+      paintPrep();
+    },
+    (err) => {
+      if (prepJob !== job) return;
+      prepJob = null;
+      paintPrep();
+      llmFailed('預備這一場的詞彙', err);
+    },
+  );
+  prepJob = job;
+  paintPrep();
+}
+
+/** For recognizers that take their hints once, at the start: give a running preparation a moment to finish. */
+async function awaitPrep(): Promise<void> {
+  if (!prepJob) return;
+  setStatus('busy', '預備這一場的詞彙');
+  await Promise.race([prepJob.done, new Promise((resolve) => setTimeout(resolve, PREP_WAIT_MS))]);
+}
+
+/** The listener's own terms and the ones prepared for this talk, for a recognizer that accepts hints. */
+function talkTerms(): string[] {
+  return parseTerms([settings.customTerms, ...(currentPrep()?.terms ?? [])].join('\n'));
 }
 
 function llmFailed(what: string, err: unknown): void {
@@ -791,6 +883,9 @@ function micErrorMessage(err: unknown): string {
 // How many built-in terms the on-device recognizer is asked to lean towards.
 // The list is skull base first; how long a list the model copes with is not documented.
 const LOCAL_HINTS = 150;
+/** How many of the listener's own terms and the ones prepared for this talk go in ahead of them. */
+const LOCAL_STRONG = 150;
+const LOCAL_TOTAL = 250;
 
 async function start(): Promise<void> {
   if (running) return;
@@ -814,6 +909,7 @@ async function start(): Promise<void> {
   paintToggle();
   hideNotice();
   llm = makeLlm();
+  ensurePrep();
   sonioxTranslates = !builtIn && !llm;
   plainOnly = builtIn && !llm;
   segmenter.reset();
@@ -836,9 +932,12 @@ async function start(): Promise<void> {
       showNotice(err instanceof Error ? err.message : String(err));
       return;
     }
+    await awaitPrep();
+    const strong = talkTerms().slice(0, LOCAL_STRONG);
+    const known = new Set(strong.map((t) => t.toLowerCase()));
     recording = startBrowserStt(settings.sourceLang, sttEvents, {
-      strong: parseTerms(settings.customTerms).slice(0, 100),
-      normal: DEFAULT_TERMS.slice(0, LOCAL_HINTS),
+      strong,
+      normal: DEFAULT_TERMS.filter((t) => !known.has(t.toLowerCase())).slice(0, Math.min(LOCAL_HINTS, LOCAL_TOTAL - strong.length)),
     });
   } else if (builtIn) {
     // Nothing may be awaited before this: iOS only starts recognition from inside the tap.
@@ -857,7 +956,11 @@ async function start(): Promise<void> {
     lastLoud = Date.now();
     mic.onLevel = onLevel;
     if (sonioxTranslates) void loadConverter();
-    recording = startStt({ settings, mic, translate: sonioxTranslates, wsUrl: DEV_STT }, sttEvents);
+    await awaitPrep();
+    recording = startStt(
+      { settings, mic, translate: sonioxTranslates, talkTerms: currentPrep()?.terms ?? [], wsUrl: DEV_STT },
+      sttEvents,
+    );
   }
   startTimer();
   void holdWakeLock();
@@ -1080,6 +1183,21 @@ function paintEngineFields(): void {
 }
 fEngine.addEventListener('change', paintEngineFields);
 
+const fPrep = $<HTMLInputElement>('f-prep');
+const prepBox = $<HTMLDetailsElement>('prep-box');
+const prepSummary = $('prep-summary');
+const prepTerms = $('prep-terms');
+const prepOutline = $('prep-outline');
+function paintPrepBox(): void {
+  const prep = isDemo ? null : currentPrep();
+  prepBox.hidden = !prep;
+  prepBox.open = false;
+  if (!prep) return;
+  prepSummary.textContent = `Claude 為這一場預備的詞彙（${prep.terms.length} 個）與大綱`;
+  prepTerms.textContent = prep.terms.join('、');
+  prepOutline.textContent = prep.outline;
+}
+
 function readLimit(text: string): number | null {
   const value = Number.parseFloat(text);
   return Number.isFinite(value) && value >= 0 ? value : null;
@@ -1098,6 +1216,8 @@ function openSettings(): void {
   fListener.value = settings.listener;
   fCards.checked = settings.autoCards;
   fNotes.checked = settings.autoNotes;
+  fPrep.checked = settings.autoPrep;
+  paintPrepBox();
   // The field shows the estimate; changing it means the listener has a truer figure.
   const left = remaining(spending);
   balanceShown = left === null ? '' : left.toFixed(2);
@@ -1124,6 +1244,7 @@ $('settings-form').addEventListener('submit', () => {
     listener: fListener.value,
     autoCards: fCards.checked,
     autoNotes: fNotes.checked,
+    autoPrep: fPrep.checked,
     spendLimit: readLimit(fLimit.value),
     showOriginal: fOriginal.checked,
   };
@@ -1144,6 +1265,7 @@ $('settings-form').addEventListener('submit', () => {
   }
   applySettings();
   if (running) showNotice('新的設定會在下次開始聆聽時生效。');
+  else ensurePrep();
 });
 $('clear').addEventListener('click', () => {
   if (running) {
@@ -1181,6 +1303,7 @@ function show(next: Session): void {
   saveNow();
   paintSessionTitle();
   paintSpend();
+  dropStalePrep();
 }
 
 function startNewSession(context: string): void {
@@ -1188,6 +1311,7 @@ function startNewSession(context: string): void {
   const empty = !session.segs.length && !session.cards.length;
   // An untouched session is reused, so pressing "new" twice leaves no blank entries behind.
   show(empty ? { ...session, context, at: Date.now() } : blankSession(context));
+  ensurePrep();
 }
 
 function openSession(id: string): void {
@@ -1257,6 +1381,7 @@ $('s-new').addEventListener('click', () => {
 $('s-close').addEventListener('click', () => sessionsDialog.close());
 paintSessionTitle();
 paintSpend();
+paintPrep();
 
 function scaleFont(step: number): void {
   settings.fontScale = Math.round(Math.max(0.7, Math.min(1.8, settings.fontScale + step)) * 10) / 10;

@@ -26,6 +26,7 @@
     <span class="timer" id="timer">00:00</span>
     <span class="meter" title="收音音量"><i id="level"></i></span>
     <span class="session-title" id="session-title"></span>
+    <span class="prep" id="prep" title="Claude 依你輸入的主題，預先整理出這一場可能出現的專有名詞與流程大綱"></span>
     <span class="spend" id="spend" title="Claude API 的估計用量，只計算這台裝置上的 NeuroLive"></span>
     <span class="rate" id="rate" title="過去一分鐘辨識到的字數。一般演講每分鐘約 120–160 個英文字"></span>
   </div>
@@ -115,8 +116,13 @@
     <label>
       <span>這場在講什麼</span>
       <textarea id="f-context" rows="3" placeholder="貼上講題、摘要或議程。例：Workshop: MMA embolization for chronic subdural hematoma — technique and complication avoidance"></textarea>
-      <small>辨識與翻譯都會參考，越具體越準。</small>
+      <small>辨識與翻譯都會參考，越具體越準。儲存後 Claude 會依這段文字預備這一場的詞彙與流程大綱（約十幾秒，一場一次）。</small>
     </label>
+    <details id="prep-box" class="prep-box" hidden>
+      <summary id="prep-summary"></summary>
+      <p id="prep-terms"></p>
+      <p id="prep-outline" class="outline"></p>
+    </details>
 
     <label>
       <span>這場會出現的專有名詞</span>
@@ -131,6 +137,7 @@
 
     <label class="check"><input type="checkbox" id="f-cards"> 自動產生術語卡</label>
     <label class="check"><input type="checkbox" id="f-notes"> 自動整理重點（每一兩分鐘一則）</label>
+    <label class="check"><input type="checkbox" id="f-prep"> 輸入主題後，自動預備這一場的詞彙與大綱</label>
     <label class="check"><input type="checkbox" id="f-original"> 字幕下方顯示原文</label>
 
     <p class="fine">API key 只存在這台裝置的瀏覽器裡，只會傳給 Soniox 與 Anthropic。聆聽時的聲音與文字會送到所用的服務處理；選「瀏覽器內建」時，聲音由瀏覽器處理，可能會送到 Apple。</p>

@@ -31,6 +31,8 @@ export interface Settings {
   autoCards: boolean;
   /** Write running notes of what the speaker covered, every minute or two. */
   autoNotes: boolean;
+  /** Have Claude work out each talk's vocabulary from its description before listening. */
+  autoPrep: boolean;
   /** Stop calling Claude once this many US dollars have been spent in all; null for no limit. */
   spendLimit: number | null;
   showOriginal: boolean;
@@ -51,6 +53,7 @@ const DEFAULTS: Settings = {
   listener: DEFAULT_LISTENER,
   autoCards: true,
   autoNotes: true,
+  autoPrep: true,
   spendLimit: 70,
   showOriginal: true,
   fontScale: 1,

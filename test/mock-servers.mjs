@@ -121,6 +121,13 @@ export function startMockLlm() {
   function replyFor(body) {
     const system = body.system.map((b) => b.text).join('\n');
     const user = body.messages.at(-1).content;
+    if (system.includes('Your job here is preparation')) {
+      const about = user.split('<talk_description>')[1].split('</talk_description>')[0].trim().split('\n')[0];
+      return JSON.stringify({
+        terms: ['Kawase triangle', 'GSPN', 'arcuate eminence', 'Dr. Prepared', about],
+        outline: `Talk on ${about}.\n1. Temporal craniotomy and extradural elevation.\n2. Drill the petrous apex.`,
+      });
+    }
     if (system.includes('term cards')) {
       const cards = user.includes('EMBOLISE') && !user.split('<terms_with_cards>')[1].includes('EMBOLISE')
         ? [{ term: 'EMBOLISE', zh: '臨床試驗', note: '手術合併 Onyx 栓塞 MMA 的 RCT，降低復發再手術率。' }]
