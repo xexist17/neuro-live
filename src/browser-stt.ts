@@ -1,4 +1,5 @@
-// Speech recognition built into the browser (Safari's dictation on iPad). Free
+// Speech recognition built into the browser (Google's service in Chrome, Apple's
+// dictation in Safari). Free
 // and needs no key, at a price: no custom vocabulary, lower accuracy on
 // specialist terms, and the browser ends a session whenever it likes, so this
 // module keeps restarting it and stitches the pieces together.
@@ -20,11 +21,28 @@ interface Recognizer {
   onresult: ((event: SpeechResultEvent) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
+  /** Chrome: recognize on this device instead of sending audio to the service. */
+  processLocally?: boolean;
+  /** Chrome, on-device only: terms the recognizer should lean towards. */
+  phrases?: unknown[];
   start(): void;
   stop(): void;
   abort(): void;
 }
-type RecognizerClass = new () => Recognizer;
+type Availability = 'available' | 'downloadable' | 'downloading' | 'unavailable';
+interface LocalOptions {
+  langs: string[];
+  processLocally: boolean;
+}
+type RecognizerClass = (new () => Recognizer) & {
+  available?: (options: LocalOptions) => Promise<Availability>;
+  install?: (options: LocalOptions) => Promise<boolean>;
+};
+type PhraseClass = new (phrase: string, boost?: number) => unknown;
+
+function phraseClass(): PhraseClass | undefined {
+  return (window as unknown as { SpeechRecognitionPhrase?: PhraseClass }).SpeechRecognitionPhrase;
+}
 
 function recognizerClass(): RecognizerClass | undefined {
   const w = window as unknown as { SpeechRecognition?: RecognizerClass; webkitSpeechRecognition?: RecognizerClass };
@@ -37,11 +55,41 @@ export function browserSttAvailable(): boolean {
 
 const LOCALES: Record<string, string> = { en: 'en-US', ja: 'ja-JP', ko: 'ko-KR' };
 
+/** Whether this browser can recognize on the device and take a list of terms to lean towards. */
+export function localSttSupported(): boolean {
+  const found = recognizerClass();
+  return (
+    !!found &&
+    typeof found.available === 'function' &&
+    typeof found.install === 'function' &&
+    typeof phraseClass() === 'function' &&
+    'processLocally' in found.prototype
+  );
+}
+
+/** Makes sure the on-device model for this language is installed, downloading it if need be. */
+export async function prepareLocalStt(lang: string, onDownload: () => void): Promise<void> {
+  const found = recognizerClass();
+  if (!found?.available || !found.install) throw new Error('這個瀏覽器不支援本機語音辨識，請用電腦版 Chrome。');
+  const options: LocalOptions = { langs: [LOCALES[lang] ?? 'en-US'], processLocally: true };
+  const status = await found.available(options);
+  if (status === 'available') return;
+  if (status === 'unavailable') throw new Error('這個瀏覽器沒有這個語言的本機辨識模型。請到設定改用「瀏覽器內建」。');
+  onDownload();
+  if (!(await found.install(options))) throw new Error('本機辨識模型下載失敗。請確認網路後再試，或到設定改用「瀏覽器內建」。');
+}
+
+/** For on-device recognition: terms to lean towards, the first group more strongly. */
+export interface Hints {
+  strong: string[];
+  normal: string[];
+}
+
 const FATAL: Record<string, string> = {
-  'not-allowed': '沒有語音辨識權限。請允許 Safari 使用麥克風與語音辨識，並確認 iPad 設定裡的「聽寫」已開啟。',
-  'service-not-allowed': '這台裝置沒有開啟語音辨識。請到 iPad 設定 → 一般 → 鍵盤，開啟「啟用聽寫」。',
+  'not-allowed': '沒有麥克風或語音辨識權限。請在網址列的網站設定允許麥克風；iPad 另外要確認「設定 → 一般 → 鍵盤 → 啟用聽寫」已開啟。',
+  'service-not-allowed': '這台裝置沒有開啟語音辨識。iPad：設定 → 一般 → 鍵盤，開啟「啟用聽寫」。Mac：系統設定 → 隱私權與安全性 → 麥克風，允許瀏覽器使用。',
   'audio-capture': '找不到麥克風。',
-  'language-not-supported': '內建語音辨識不支援這個語言，請到設定改用 Soniox。',
+  'language-not-supported': '這個辨識方式不支援這個語言，請到設定換一種語音辨識。',
 };
 
 /**
@@ -53,7 +101,7 @@ const FATAL: Record<string, string> = {
 const COMMIT_AT = 26;
 const HOLD_BACK = 6;
 
-export function startBrowserStt(lang: string, events: SttEvents): SttRun {
+export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints): SttRun {
   const found = recognizerClass();
   if (!found) throw new Error('這個瀏覽器沒有內建語音辨識。');
   const Recognizer: RecognizerClass = found;
@@ -93,6 +141,7 @@ export function startBrowserStt(lang: string, events: SttEvents): SttRun {
   let heardSomething = false;
   let quickFailures = 0;
   let stopped: (() => void) | null = null;
+  let useHints = hints !== undefined;
 
   function fail(message: string): void {
     wanted = false;
@@ -170,7 +219,27 @@ export function startBrowserStt(lang: string, events: SttEvents): SttRun {
       events.onState('recording');
     };
     rec.onresult = onResult;
+    if (hints) {
+      rec.processLocally = true;
+      const Phrase = phraseClass();
+      if (useHints && Phrase) {
+        try {
+          rec.phrases = [
+            ...hints.strong.map((term) => new Phrase(term, 7)),
+            ...hints.normal.map((term) => new Phrase(term, 3)),
+          ];
+        } catch {
+          useHints = false;
+        }
+      }
+    }
     rec.onerror = ({ error }) => {
+      if (error === 'phrases-not-supported' && useHints) {
+        // The session ends; onEnd restarts it without the list.
+        useHints = false;
+        events.onError('這個本機辨識模型不接受名詞表，改為不帶名詞表繼續聆聽。');
+        return;
+      }
       const message = FATAL[error];
       if (message) fail(message);
       // "no-speech", "aborted" and "network" end the session; onEnd restarts it.

@@ -1,6 +1,7 @@
 import type { RecordingState } from '@soniox/client';
 import { LectureMic } from './audio';
-import { browserSttAvailable, startBrowserStt } from './browser-stt';
+import { browserSttAvailable, localSttSupported, prepareLocalStt, startBrowserStt } from './browser-stt';
+import { DEFAULT_TERMS, parseTerms } from './glossary';
 import { runDemo } from './demo';
 import { Llm, describeLlmError, isKeyProblem, type Turn } from './llm';
 import { BRISK, PATIENT, Segmenter } from './segmenter';
@@ -642,28 +643,37 @@ function onLevel(peak: number): void {
     lastLoud = Date.now();
     hideNotice('quiet');
   } else if (sttState === 'recording' && Date.now() - lastLoud > QUIET_AFTER_MS && notice.hidden) {
-    showNotice('幾乎收不到聲音。請把 iPad 靠近講者或喇叭，或接上外接麥克風。', 'quiet');
+    showNotice('幾乎收不到聲音。請把裝置靠近講者或喇叭，或接上外接麥克風。', 'quiet');
   }
 }
 
 function micErrorMessage(err: unknown): string {
   if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
-    return '沒有麥克風權限。請在 Safari 網址列的「大小」選單 → 網站設定，把麥克風改成允許。';
+    return '沒有麥克風權限。請在瀏覽器網址列的網站設定，把麥克風改成允許。';
   }
   if (err instanceof DOMException && err.name === 'NotFoundError') return '找不到麥克風。';
   return describeSttError(err);
 }
 
+// How many built-in terms the on-device recognizer is asked to lean towards.
+// The list is skull base first; how long a list the model copes with is not documented.
+const LOCAL_HINTS = 150;
+
 async function start(): Promise<void> {
   if (running) return;
   stopDemo();
-  const builtIn = settings.engine === 'browser';
+  const local = settings.engine === 'local';
+  const builtIn = local || settings.engine === 'browser';
   if (!builtIn && !settings.sonioxKey.trim()) {
     openSettings();
     return;
   }
   if (builtIn && !browserSttAvailable()) {
-    showNotice('這個瀏覽器沒有內建語音辨識。請直接用 Safari 開啟這個網頁，或到設定改用 Soniox。');
+    showNotice('這個瀏覽器沒有內建語音辨識。請用 Chrome 或 Safari 開啟這個網頁，或到設定改用 Soniox。');
+    return;
+  }
+  if (local && !localSttSupported()) {
+    showNotice('這個瀏覽器不支援本機辨識。請用電腦版 Chrome，或到設定改用「瀏覽器內建」。');
     return;
   }
   if (isDemo) resetSession();
@@ -682,7 +692,22 @@ async function start(): Promise<void> {
   lastNoteAt = Date.now();
   // The browser's recognizer owns the microphone, so there is no level to show.
   document.body.classList.toggle('no-meter', builtIn);
-  if (builtIn) {
+  if (local) {
+    setStatus('busy', '準備本機辨識');
+    try {
+      await prepareLocalStt(settings.sourceLang, () => setStatus('busy', '下載本機辨識模型'));
+    } catch (err) {
+      running = false;
+      paintToggle();
+      setStatus('idle', '待機');
+      showNotice(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    recording = startBrowserStt(settings.sourceLang, sttEvents, {
+      strong: parseTerms(settings.customTerms).slice(0, 100),
+      normal: DEFAULT_TERMS.slice(0, LOCAL_HINTS),
+    });
+  } else if (builtIn) {
     // Nothing may be awaited before this: iOS only starts recognition from inside the tap.
     recording = startBrowserStt(settings.sourceLang, sttEvents);
   } else {
@@ -906,13 +931,18 @@ function applySettings(): void {
 }
 
 const sonioxField = $('soniox-field');
-fEngine.addEventListener('change', () => {
-  sonioxField.hidden = fEngine.value === 'browser';
-});
+const localNote = $('local-note');
+const localOption = fEngine.querySelector<HTMLOptionElement>('option[value="local"]')!;
+function paintEngineFields(): void {
+  sonioxField.hidden = fEngine.value !== 'soniox';
+  localNote.hidden = fEngine.value !== 'local';
+}
+fEngine.addEventListener('change', paintEngineFields);
 
 function openSettings(): void {
+  localOption.hidden = !localSttSupported() && settings.engine !== 'local';
   fEngine.value = settings.engine;
-  sonioxField.hidden = settings.engine === 'browser';
+  paintEngineFields();
   fSoniox.value = settings.sonioxKey;
   fAnthropic.value = settings.anthropicKey;
   fModel.value = settings.model;

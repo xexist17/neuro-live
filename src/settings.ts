@@ -13,7 +13,7 @@ export const SOURCE_LANGS: { code: string; label: string }[] = [
   { code: 'auto', label: '自動偵測' },
 ];
 
-export type Engine = 'soniox' | 'browser';
+export type Engine = 'soniox' | 'browser' | 'local';
 
 export interface Settings {
   /** Which speech recognizer listens: the Soniox service, or the one built into the browser. */
@@ -62,7 +62,7 @@ export function loadSettings(): Settings {
     const saved = JSON.parse(raw) as Partial<Settings>;
     const merged = { ...DEFAULTS, ...saved };
     if (!MODELS.some((m) => m.id === merged.model)) merged.model = DEFAULTS.model;
-    if (merged.engine !== 'browser') merged.engine = 'soniox';
+    if (merged.engine !== 'browser' && merged.engine !== 'local') merged.engine = 'soniox';
     return merged;
   } catch {
     return { ...DEFAULTS };

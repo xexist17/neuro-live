@@ -363,6 +363,62 @@ await check('Claude only: an unsure caption is settled by what came next; runnin
   await context.close();
 });
 
+// Chrome's on-device recognizer: needs its language model installed, takes a
+// list of terms to lean towards, and may refuse the list.
+function fakeLocalRecognizer(refusesPhrases) {
+  window.__local = { installs: 0, sessions: [] };
+  window.SpeechRecognitionPhrase = class { constructor(phrase, boost) { this.phrase = phrase; this.boost = boost; } };
+  window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    static available() { return Promise.resolve(window.__local.installs ? 'available' : 'downloadable'); }
+    static install() { window.__local.installs += 1; return new Promise((r) => setTimeout(() => r(true), 150)); }
+    start() {
+      const phrases = this.phrases ?? [];
+      window.__local.sessions.push({ local: this.processLocally, phrases: phrases.map((p) => `${p.phrase}:${p.boost}`) });
+      if (refusesPhrases && phrases.length) {
+        setTimeout(() => { this.onerror?.({ error: 'phrases-not-supported' }); this.onend?.(); }, 30);
+        return;
+      }
+      setTimeout(() => this.onstart?.(), 20);
+      setTimeout(() => this.onresult?.({ resultIndex: 0, results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript: 'We drill the Kawase triangle medial to the GSPN.' } } } }), 80);
+    }
+    stop() { setTimeout(() => this.onend?.(), 20); }
+    abort() { setTimeout(() => this.onend?.(), 20); }
+  };
+  SpeechRecognition.prototype.processLocally = false;
+}
+
+for (const refuses of [false, true]) {
+  await check(`on-device recognizer: model installed, terms passed${refuses ? '; carries on without them when refused' : ''}`, async () => {
+    resetMocks();
+    const { context, page, errors } = await open({ engine: 'local', sonioxKey: '', anthropicKey: '', customTerms: 'Dr. Fukushima' });
+    await page.addInitScript(fakeLocalRecognizer, refuses);
+    await page.reload();
+    await page.click('#toggle');
+    await page.waitForFunction(() => document.querySelector('#status-text').textContent === '下載本機辨識模型');
+    await page.waitForFunction(() => document.querySelector('#segments').textContent.includes('Kawase triangle'), null, { timeout: 15000 });
+    const local = await page.evaluate(() => window.__local);
+    assert.equal(local.installs, 1);
+    assert.equal(local.sessions[0].local, true);
+    assert.ok(local.sessions[0].phrases.includes('Dr. Fukushima:7'), 'the listener\'s own terms lean hardest');
+    assert.ok(local.sessions[0].phrases.includes('GSPN:3') && local.sessions[0].phrases.includes('dura propria:3'));
+    assert.ok(local.sessions[0].phrases.length <= 151);
+    if (refuses) {
+      assert.equal(local.sessions.length, 2);
+      assert.deepEqual(local.sessions[1], { local: true, phrases: [] });
+      assert.match(await page.textContent('#notice-text'), /不接受名詞表/);
+    } else {
+      assert.equal(local.sessions.length, 1);
+    }
+    await page.click('#toggle');
+    await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+    await page.click('#open-settings');
+    assert.equal(await page.isVisible('#local-note'), true);
+    assert.equal(await page.isHidden('#soniox-field'), true);
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+}
+
 // Recognizers disagree on how results are numbered. One reuses slot 0 for every
 // utterance; another keeps one slot whose text grows for the whole session.
 function fakeSlotReuse(cumulative) {
