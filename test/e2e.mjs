@@ -367,6 +367,77 @@ await check('Claude only: an unsure caption is settled by what came next; runnin
   await context.close();
 });
 
+await check('spending: each call is costed from its token counts and counted down from the entered balance', async () => {
+  resetMocks();
+  // The stand-in reports 1,000 input, 3,000 cache-read and 200 output tokens per call.
+  const perCall = { 'claude-opus-5-5': (1000 * 4 + 3000 * 0.2 + 200 * 20) / 1e6, 'claude-haiku-5-5': (1000 * 0.1 + 3000 * 0.01 + 200 * 0.5) / 1e6 };
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', model: 'claude-opus-5-5' });
+  await page.addInitScript(fakeSkullBaseTalk);
+  await page.reload();
+  assert.equal(await page.isVisible('#spend'), false, 'nothing shown before anything is spent or entered');
+  await page.click('#open-settings');
+  assert.equal(await page.inputValue('#f-balance'), '');
+  await page.fill('#f-balance', '5');
+  await page.click('#settings-form button[type=submit]');
+  assert.equal(await page.textContent('#spend'), '約剩 US$5.00');
+
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length === 3, null, { timeout: 15000 });
+  await page.click('#toggle');
+  await page.waitForSelector('.card.notes');
+  await page.waitForFunction(() => document.querySelectorAll('.seg .zh.pending').length === 0);
+  await page.waitForTimeout(600);
+  const calls = llm.requests.length;
+  assert.ok(calls >= 5, `${calls} calls`);
+  const left = 5 - calls * perCall['claude-opus-5-5'];
+  assert.equal(await page.textContent('#spend'), `約剩 US$${left.toFixed(2)}`);
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('neurolive.usage.v1')));
+  assert.ok(Math.abs(stored.sinceBalance - calls * perCall['claude-opus-5-5']) < 1e-9);
+
+  // The settings field shows the estimate; leaving it alone changes nothing, correcting it restarts the count.
+  await page.click('#open-settings');
+  assert.equal(await page.inputValue('#f-balance'), left.toFixed(2));
+  assert.match(await page.textContent('#spend-note'), /累計已用 US\$0\.0\d/);
+  await page.click('#settings-form button[type=submit]');
+  assert.equal(await page.textContent('#spend'), `約剩 US$${left.toFixed(2)}`);
+  await page.click('#open-settings');
+  await page.fill('#f-balance', '0.5');
+  await page.click('#settings-form button[type=submit]');
+  assert.equal(await page.textContent('#spend'), '約剩 US$0.50');
+  assert.equal(await page.evaluate(() => document.querySelector('#spend').classList.contains('low')), true);
+
+  // The session remembers what it cost, and the figure survives a reload.
+  await page.reload();
+  assert.equal(await page.textContent('#spend'), '約剩 US$0.50');
+  await page.click('#open-sessions');
+  assert.match((await texts(page, '#s-list .meta'))[0], /3 段 · US\$0\.0\d · 目前/);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await check('spending: with no balance entered the bar shows what this session cost; an empty account is explained', async () => {
+  resetMocks();
+  const { context, page } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'claude-test', model: 'claude-haiku-5-5' });
+  await page.addInitScript(fakeSkullBaseTalk);
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length === 3, null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelector('#spend').textContent.startsWith('本場 US$0.00'));
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  await context.close();
+
+  const empty = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'no-credit' });
+  await empty.page.addInitScript(fakeSkullBaseTalk);
+  await empty.page.reload();
+  await empty.page.click('#toggle');
+  await empty.page.waitForFunction(() => document.querySelector('#notice-text').textContent.includes('額度用完了'), null, { timeout: 15000 });
+  await empty.page.waitForFunction(() => document.querySelectorAll('.seg').length === 3, null, { timeout: 15000 });
+  assert.ok((await texts(empty.page, '.seg .en'))[0].includes('GSPN'), 'the original text is still shown');
+  assert.equal(await empty.page.isVisible('#spend'), false);
+  await empty.context.close();
+});
+
 // Says one numbered sentence each time listening starts.
 function fakeOneLinePerRun() {
   let runs = 0;

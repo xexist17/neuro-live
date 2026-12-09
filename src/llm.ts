@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { DEFAULT_TERMS, parseTerms } from './glossary';
 import type { ModelId, Settings } from './settings';
+import { costOf } from './usage';
 
 type StreamParams = Parameters<Anthropic['beta']['messages']['stream']>[0];
 
@@ -116,8 +117,15 @@ export function isKeyProblem(err: unknown): boolean {
   return err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError;
 }
 
+/** The account has no credit left, or hit the spending limit it set. */
+export function isOutOfCredit(err: unknown): boolean {
+  if (!(err instanceof Anthropic.APIError)) return false;
+  return err.status === 402 || /credit balance|usage limits/i.test(err.message);
+}
+
 export function describeLlmError(err: unknown): string {
   if (err instanceof RefusalError) return err.message;
+  if (isOutOfCredit(err)) return 'Claude 的額度用完了，請到 Console 的 Billing 頁面儲值';
   if (err instanceof Anthropic.AuthenticationError) return 'Claude API key 無效';
   if (err instanceof Anthropic.PermissionDeniedError) return 'Claude API key 沒有使用這個模型的權限';
   if (err instanceof Anthropic.RateLimitError) return 'Claude 請求太頻繁，稍後再試';
@@ -131,6 +139,9 @@ export class Llm {
   private readonly model: ModelId;
   private readonly notes: string;
   private readonly listener: string;
+
+  /** Called with what each request cost, in US dollars. */
+  onCost: (usd: number) => void = () => {};
 
   constructor(settings: Settings, baseURL?: string) {
     // The key belongs to the person using this page on their own device and is
@@ -176,6 +187,7 @@ export class Llm {
       stream.on('text', (_delta, snapshot) => onText(snapshot));
     }
     const message = await stream.finalMessage();
+    this.onCost(costOf(this.model, message.model, message.usage));
     if (message.stop_reason === 'refusal') throw new RefusalError();
     return message.content
       .map((block) => (block.type === 'text' ? block.text : ''))

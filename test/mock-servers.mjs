@@ -153,13 +153,18 @@ export function startMockLlm() {
       return res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }));
     }
 
+    if (req.headers.authorization === 'Bearer no-credit') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.' } }));
+    }
+
     const text = replyFor(body);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const event = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     event('message_start', {
       message: {
         id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [],
-        stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 },
+        stop_reason: null, stop_sequence: null, usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 3000, output_tokens: 0 },
       },
     });
     event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
@@ -168,7 +173,7 @@ export function startMockLlm() {
       await sleep(8);
     }
     event('content_block_stop', { index: 0 });
-    event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 20 } });
+    event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 200 } });
     event('message_stop', {});
     res.end();
   });

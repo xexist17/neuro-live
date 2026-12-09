@@ -81,6 +81,10 @@ button.stop { background: transparent; border-color: var(--danger); color: var(-
 .meter { width: 72px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; flex: none; }
 .session-title { max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 0.9rem; }
 .session-title:empty { display: none; }
+.spend { color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.spend.low { color: var(--warn); }
+.spend:empty { display: none; }
+dialog a { color: var(--accent); }
 .rate { color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rate.low { color: var(--warn); }
 .meter i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 90ms linear; }
@@ -243,7 +247,7 @@ dialog label > span { font-weight: 600; font-size: 0.95rem; }
 dialog label em { margin-left: 6px; font-style: normal; font-weight: 400; color: var(--muted); font-size: 0.85rem; }
 dialog small, .fine { color: var(--muted); font-size: 0.85rem; }
 .fine { margin: 0; }
-dialog input[type="password"], dialog select, dialog textarea {
+dialog input[type="password"], dialog input[type="number"], dialog select, dialog textarea {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--line);

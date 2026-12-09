@@ -3,7 +3,7 @@ import { LectureMic } from './audio';
 import { browserSttAvailable, localSttSupported, prepareLocalStt, startBrowserStt } from './browser-stt';
 import { DEFAULT_TERMS, parseTerms } from './glossary';
 import { runDemo } from './demo';
-import { Llm, describeLlmError, isKeyProblem, type Turn } from './llm';
+import { Llm, describeLlmError, isKeyProblem, isOutOfCredit, type Turn } from './llm';
 import { BRISK, PATIENT, Segmenter } from './segmenter';
 import {
   loadIndex,
@@ -17,6 +17,7 @@ import {
   type SessionMeta,
 } from './sessions';
 import { MODELS, SOURCE_LANGS, loadSettings, saveSettings, type Engine, type ModelId, type Settings } from './settings';
+import { dollars, loadSpending, remaining, saveSpending, type Spending } from './usage';
 import { describeSttError, startStt, type SttEvents, type SttRun } from './stt';
 
 declare const __DEV__: boolean;
@@ -57,6 +58,8 @@ interface Session {
   at: number;
   segs: Seg[];
   cards: Card[];
+  /** What this session has cost in Claude API calls, in US dollars. */
+  cost?: number;
 }
 
 let settings: Settings = loadSettings();
@@ -66,7 +69,7 @@ function blankSession(context: string): Session {
 }
 
 function metaOf(s: Session): SessionMeta {
-  return { id: s.id, title: titleFrom(s.context), at: s.segs[0]?.at ?? s.at, count: s.segs.length };
+  return { id: s.id, title: titleFrom(s.context), at: s.segs[0]?.at ?? s.at, count: s.segs.length, cost: s.cost ?? 0 };
 }
 
 function asSession(saved: unknown): Session | null {
@@ -80,6 +83,7 @@ function asSession(saved: unknown): Session | null {
     at: typeof s.at === 'number' ? s.at : (s.segs[0]?.at ?? Date.now()),
     segs: s.segs,
     cards: s.cards,
+    cost: Number(s.cost) || 0,
   };
 }
 
@@ -309,14 +313,59 @@ function resetSession(): void {
 
 let llm: Llm | null = null;
 
+// ---------------------------------------------------------------- spending
+
+const spendEl = $('spend');
+let spending: Spending = loadSpending();
+const LOW_BALANCE = 1;
+let lowBalanceWarned = false;
+
+function paintSpend(): void {
+  const left = remaining(spending);
+  if (left !== null) {
+    spendEl.textContent = `約剩 ${dollars(left)}`;
+    spendEl.classList.toggle('low', left < LOW_BALANCE);
+  } else {
+    spendEl.textContent = session.cost ? `本場 ${dollars(session.cost)}` : '';
+    spendEl.classList.remove('low');
+  }
+}
+
+function spent(usd: number): void {
+  if (!(usd > 0)) return;
+  spending.sinceBalance += usd;
+  spending.total += usd;
+  saveSpending(spending);
+  if (!isDemo) {
+    session.cost = (session.cost ?? 0) + usd;
+    save();
+  }
+  paintSpend();
+  const left = remaining(spending);
+  if (left !== null && left < LOW_BALANCE && !lowBalanceWarned && notice.hidden) {
+    lowBalanceWarned = true;
+    showNotice(`Claude 的估計剩餘額度不到 ${dollars(LOW_BALANCE)}。額度用完後字幕會只剩原文，請到 Console 的 Billing 頁面儲值。`);
+  }
+}
+
+function makeLlm(): Llm | null {
+  if (!settings.anthropicKey.trim()) return null;
+  const made = new Llm(settings, DEV_LLM);
+  made.onCost = spent;
+  return made;
+}
+
 /** The run's engine, or a fresh one so recap and explain also work after stopping. */
 function engine(): Llm | null {
   if (llm) return llm;
-  return settings.anthropicKey.trim() ? new Llm(settings, DEV_LLM) : null;
+  return makeLlm();
 }
 
 function llmFailed(what: string, err: unknown): void {
-  if (isKeyProblem(err)) {
+  if (isOutOfCredit(err)) {
+    llm = null;
+    showNotice(`${describeLlmError(err)}。這次聆聽先只顯示原文。`);
+  } else if (isKeyProblem(err)) {
     llm = null;
     showNotice(`${describeLlmError(err)}，請到設定檢查。這次聆聽先只顯示原文。`);
   } else {
@@ -729,7 +778,7 @@ async function start(): Promise<void> {
   running = true;
   paintToggle();
   hideNotice();
-  llm = settings.anthropicKey.trim() ? new Llm(settings, DEV_LLM) : null;
+  llm = makeLlm();
   sonioxTranslates = !builtIn && !llm;
   plainOnly = builtIn && !llm;
   segmenter.reset();
@@ -970,6 +1019,9 @@ const fTerms = $<HTMLTextAreaElement>('f-terms');
 const fListener = $<HTMLTextAreaElement>('f-listener');
 const fCards = $<HTMLInputElement>('f-cards');
 const fNotes = $<HTMLInputElement>('f-notes');
+const fBalance = $<HTMLInputElement>('f-balance');
+const spendNote = $('spend-note');
+let balanceShown = '';
 const fOriginal = $<HTMLInputElement>('f-original');
 
 for (const model of MODELS) fModel.append(new Option(model.label, model.id));
@@ -1003,6 +1055,11 @@ function openSettings(): void {
   fListener.value = settings.listener;
   fCards.checked = settings.autoCards;
   fNotes.checked = settings.autoNotes;
+  // The field shows the estimate; changing it means the listener has a truer figure.
+  const left = remaining(spending);
+  balanceShown = left === null ? '' : left.toFixed(2);
+  fBalance.value = balanceShown;
+  spendNote.textContent = spending.total > 0 ? ` 這台裝置累計已用 ${dollars(spending.total)}。` : '';
   fOriginal.checked = settings.showOriginal;
   dialog.showModal();
 }
@@ -1024,6 +1081,13 @@ $('settings-form').addEventListener('submit', () => {
     autoNotes: fNotes.checked,
     showOriginal: fOriginal.checked,
   };
+  if (fBalance.value.trim() !== balanceShown) {
+    const entered = Number.parseFloat(fBalance.value);
+    spending = { ...spending, balance: Number.isFinite(entered) && entered >= 0 ? entered : null, sinceBalance: 0 };
+    saveSpending(spending);
+    lowBalanceWarned = false;
+    paintSpend();
+  }
   saveSettings(settings);
   if (!isDemo && session.context !== settings.talkContext) {
     session.context = settings.talkContext;
@@ -1068,6 +1132,7 @@ function show(next: Session): void {
   renderAll();
   saveNow();
   paintSessionTitle();
+  paintSpend();
 }
 
 function startNewSession(context: string): void {
@@ -1102,7 +1167,7 @@ function paintSessionList(): void {
     const when = new Date(meta.at).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
     open.append(
       el('span', 'name', meta.title || '未命名的場次'),
-      el('span', 'meta', `${when} · ${meta.count} 段${meta.id === session.id ? ' · 目前' : ''}`),
+      el('span', 'meta', `${when} · ${meta.count} 段${meta.cost ? ` · ${dollars(meta.cost)}` : ''}${meta.id === session.id ? ' · 目前' : ''}`),
     );
     open.addEventListener('click', () => {
       openSession(meta.id);
@@ -1143,6 +1208,7 @@ $('s-new').addEventListener('click', () => {
 });
 $('s-close').addEventListener('click', () => sessionsDialog.close());
 paintSessionTitle();
+paintSpend();
 
 function scaleFont(step: number): void {
   settings.fontScale = Math.round(Math.max(0.7, Math.min(1.8, settings.fontScale + step)) * 10) / 10;

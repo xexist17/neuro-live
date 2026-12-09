@@ -26,6 +26,7 @@
     <span class="timer" id="timer">00:00</span>
     <span class="meter" title="收音音量"><i id="level"></i></span>
     <span class="session-title" id="session-title"></span>
+    <span class="spend" id="spend" title="Claude API 的估計用量，只計算這台裝置上的 NeuroLive"></span>
     <span class="rate" id="rate" title="過去一分鐘辨識到的字數。一般演講每分鐘約 120–160 個英文字"></span>
   </div>
   <div class="actions">
@@ -86,6 +87,12 @@
       <span>Claude API key <em>選填・翻譯、術語卡、重點回顧</em></span>
       <input type="password" id="f-anthropic" autocomplete="off" autocapitalize="off" spellcheck="false">
       <small>到 platform.claude.com 建立。沒填的話：Soniox 會改用它的內建翻譯；瀏覽器內建辨識則只顯示原文。兩者都沒有術語卡與重點回顧。</small>
+    </label>
+
+    <label>
+      <span>Claude 剩餘額度（US$）<em>選填・估計值</em></span>
+      <input type="number" id="f-balance" inputmode="decimal" min="0" step="0.01" placeholder="例：5.00">
+      <small>Claude 沒有提供查詢餘額的方法，所以這是估計：把 <a href="https://platform.claude.com/spending/billing" target="_blank" rel="noopener">Console 的 Billing 頁面</a>顯示的餘額填進來，NeuroLive 會依每次呼叫的實際用量往下扣，顯示在計時器旁邊。只計算這台裝置上 NeuroLive 的用量，數字不準時回來這裡改成 Console 上的數字即可。<span id="spend-note"></span></small>
     </label>
 
     <div class="row">

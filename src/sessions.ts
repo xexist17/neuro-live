@@ -7,6 +7,8 @@ export interface SessionMeta {
   at: number;
   /** Captions in it, for the list. */
   count: number;
+  /** Spent on Claude API calls in it, in US dollars. */
+  cost?: number;
 }
 
 export interface SessionIndex {
