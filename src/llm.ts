@@ -36,12 +36,13 @@ export class RefusalError extends Error {
  * Per-model request settings, tuned for captions that must appear quickly.
  * Opus 5.5 and Sonnet 5.5 can decline a request on a safety classifier; the
  * server-side fallback re-runs a declined request on another model within the
- * same call. Haiku 5.5 has no server-side fallback but lets thinking be turned
- * off, which is what makes it the fastest option.
+ * same call. Haiku 5.5 has no server-side fallback. Thinking is left on for
+ * all of them at low effort: with it off, the model does its working-out in
+ * the reply, and that would land in the middle of a caption.
  */
 function tuning(model: ModelId): Partial<StreamParams> {
   if (model === 'claude-haiku-5-5') {
-    return { thinking: { type: 'disabled' }, output_config: { effort: 'low' } };
+    return { output_config: { effort: 'low' } };
   }
   return {
     output_config: { effort: 'low' },
@@ -95,7 +96,7 @@ Never copy the recognizer's nonsense words into the caption; leftover English in
 
 Sometimes a segment comes back for a second look, with what the speaker said next added under it. That happens when your first caption left a (?) or a 〔聽不清〕, or when the segment was cut off in mid-sentence: what follows often settles what a word was, and how the sentence turns out. Write the caption for the current segment again in full, resolving what the later speech makes clear and keeping the marks on what it does not. Translate only the current segment, not what came next.
 
-Reply with the caption text for the current segment and nothing else: no quotation marks, labels or notes. If the segment is only filler or noise, reply with "…".`;
+Reply with the caption text for the current segment and nothing else: no quotation marks, labels or notes. Your reply is put on screen exactly as written, so do the working-out of misheard words before you write: a remark such as '"pretty girl" maybe "ligated"' in the reply would appear in the middle of the caption. If the segment is only filler or noise, reply with "…".`;
 
 const CARDS_TASK = `Your job here is term cards. Beside the captions the app shows short cards for things in the talk that this listener may not know, or may not have caught. You are given the newest stretch of transcript and the list of terms that already have a card.
 

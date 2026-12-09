@@ -167,6 +167,7 @@ body.hide-original .seg .zh:not(.failed):not(.pending) + .en { display: none; }
   overflow-wrap: anywhere;
 }
 .live .firm { color: var(--text); }
+.live.quiet { color: var(--warn); font-size: 0.9rem; }
 
 .jump {
   position: absolute;

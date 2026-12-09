@@ -98,6 +98,13 @@ const FATAL: Record<string, string> = {
  * leave a minute of speech untranslated, so once enough unconfirmed words pile
  * up, all but the newest few (which may still be revised) are treated as final.
  */
+/**
+ * Chrome's recognizer sometimes goes deaf in the middle of a session: no more
+ * results, and no error or end event either, for the better part of a minute.
+ * A session that has given no sign of life for this long is replaced.
+ */
+const STALL_MS = 12_000;
+
 export const COMMIT_AT = 26;
 /** For a listener who would rather have the words sooner than settled. */
 export const COMMIT_AT_FAST = 16;
@@ -144,9 +151,27 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
   let quickFailures = 0;
   let stopped: (() => void) | null = null;
   let useHints = hints !== undefined;
+  let lastSign = 0; // when the current session last started or produced a result
+  let afterStall = false;
+
+  function checkStall(): void {
+    const stuck = current;
+    if (!wanted || !stuck || Date.now() - lastSign < STALL_MS) return;
+    lastSign = Date.now();
+    afterStall = true;
+    stuck.abort();
+    // A session this far gone may not even report that it ended.
+    setTimeout(() => {
+      if (current !== stuck) return;
+      stuck.onstart = stuck.onresult = stuck.onerror = stuck.onend = null;
+      onEnd();
+    }, 1500);
+  }
+  const watchdog = setInterval(checkStall, 2000);
 
   function fail(message: string): void {
     wanted = false;
+    clearInterval(watchdog);
     current?.abort();
     events.onError(message);
     events.onState('error');
@@ -154,6 +179,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
 
   function onResult(event: SpeechResultEvent): void {
     heardSomething = true;
+    lastSign = Date.now();
     let tentative = '';
     let firstOpen = true;
     for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -207,7 +233,8 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
       return;
     }
     // Speech during the gap is lost, so restart at once unless the last start failed outright.
-    setTimeout(begin, quickFailures ? 400 : 50);
+    setTimeout(begin, quickFailures || afterStall ? 400 : 50);
+    afterStall = false;
   }
 
   function begin(): void {
@@ -218,6 +245,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
     rec.interimResults = true;
     rec.onstart = () => {
       active = true;
+      lastSign = Date.now();
       events.onState('recording');
     };
     rec.onresult = onResult;
@@ -249,6 +277,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
     rec.onend = onEnd;
     current = rec;
     startedAt = Date.now();
+    lastSign = startedAt;
     heardSomething = false;
     try {
       rec.start();
@@ -264,6 +293,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
   return {
     stop() {
       wanted = false;
+      clearInterval(watchdog);
       return new Promise<void>((resolve) => {
         const finish = () => {
           stopped = null;
@@ -278,6 +308,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
     },
     cancel() {
       wanted = false;
+      clearInterval(watchdog);
       current?.abort();
       events.onState('canceled');
     },

@@ -160,14 +160,15 @@ await check('Claude run: audio streams, captions translate, cards, recap, explai
   await context.close();
 });
 
-await check('Haiku: thinking off, no server-side fallback', async () => {
+await check('Haiku: low effort with thinking left on, no server-side fallback', async () => {
   resetMocks();
   const { context, page } = await open({ sonioxKey: 'soniox-test', anthropicKey: 'claude-test', model: 'claude-haiku-5-5' });
   await page.click('#toggle');
   await page.waitForFunction(() => document.querySelectorAll('.seg .zh:not(.pending)').length >= 1, null, { timeout: 15000 });
   const req = llm.requests[0];
   assert.equal(req.body.model, 'claude-haiku-5-5');
-  assert.deepEqual(req.body.thinking, { type: 'disabled' });
+  assert.equal(req.body.thinking, undefined);
+  assert.equal(req.body.output_config.effort, 'low');
   assert.equal(req.body.fallbacks, undefined);
   assert.equal(req.headers['anthropic-beta'], undefined);
   await context.close();
@@ -886,6 +887,42 @@ await check('built-in recognizer, fast pace: captioned every few sentences, each
   const again = llm.requests.filter((r) => r.body.messages[0].content.includes('<what_came_next>'));
   assert.ok(again.length >= 3 && again.length <= shown.length - 1, `${again.length} second looks for ${shown.length} captions`);
   assert.match(again[0].body.messages[0].content, /<current_segment>\nword0 /);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// A recognizer that goes deaf: the first session says one sentence, then gives
+// no results, no error and no end. The replacement sessions work.
+function fakeDeafRecognizer() {
+  window.__sessions = 0;
+  const result = (transcript) => ({ resultIndex: 0, results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript } } } });
+  window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() {
+      const n = (window.__sessions += 1);
+      setTimeout(() => this.onstart?.(), 20);
+      setTimeout(() => this.onresult?.(result(n === 1
+        ? 'The first sentence is heard before the recognizer goes deaf for no reason at all, which it does.'
+        : 'After the restart the speaker is heard again and the next landmark is the arcuate eminence here.')), 200);
+    }
+    stop() { setTimeout(() => this.onend?.(), 20); }
+    abort() { if (window.__sessions > 1) setTimeout(() => this.onend?.(), 20); } // the deaf one does not even end
+  };
+}
+
+await check('built-in recognizer: a session that goes deaf is noticed, said so, and replaced', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '', autoPrep: false });
+  await page.addInitScript(fakeDeafRecognizer);
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length === 1, null, { timeout: 15000 });
+  await page.waitForFunction(() => /^已 1\d 秒沒有辨識到語音$/.test(document.querySelector('#live').textContent), null, { timeout: 20000 });
+  await page.waitForFunction(() => document.querySelectorAll('.seg').length === 2, null, { timeout: 20000 });
+  assert.match((await texts(page, '.seg .en'))[1], /After the restart/);
+  assert.equal(await page.evaluate(() => window.__sessions), 2);
+  assert.equal(await page.evaluate(() => document.querySelector('#live').classList.contains('quiet')), false);
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
   assert.deepEqual(errors, []);
   await context.close();
 });

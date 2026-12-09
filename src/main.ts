@@ -249,7 +249,32 @@ function addSegment(source: string): Seg {
   return seg;
 }
 
+/** When the recognizer last delivered any words, confirmed or not. */
+let lastWordsAt = 0;
+const QUIET_MS = 10_000;
+
+/** Says so on the live line when nothing has been recognized for a while, so a stall explains itself. */
+function paintQuiet(): void {
+  if (!running || !lastWordsAt) return;
+  const quiet = Date.now() - lastWordsAt;
+  if (quiet < QUIET_MS || (liveEl.textContent && !liveEl.classList.contains('quiet'))) return;
+  liveEl.classList.add('quiet');
+  liveEl.textContent = `已 ${Math.floor(quiet / 1000)} 秒沒有辨識到語音`;
+}
+
+function heardWords(): void {
+  lastWordsAt = Date.now();
+  if (liveEl.classList.contains('quiet')) {
+    liveEl.classList.remove('quiet');
+    liveEl.textContent = '';
+  }
+}
+
 function setLive(firm: string, tentative: string): void {
+  const empty = !(firm + tentative).trim();
+  if (empty && liveEl.classList.contains('quiet') && running) return;
+  if (!empty) heardWords();
+  liveEl.classList.remove('quiet');
   liveEl.replaceChildren(el('span', 'firm', firm), document.createTextNode(tentative));
   if (!(firm + tentative).trim()) waitingSince = 0;
   else if (!waitingSince) waitingSince = Date.now();
@@ -805,6 +830,7 @@ function paintRate(elapsedMs: number): void {
 const sttEvents: SttEvents = {
   onFinal(text) {
     heard.push({ at: Date.now(), count: countUnits(text) });
+    if (text.trim()) heardWords();
     if (!sonioxTranslates) {
       segmenter.push(text);
       return;
@@ -878,6 +904,7 @@ function startTimer(): void {
     const mm = String(Math.floor(s / 60)).padStart(2, '0');
     timerEl.textContent = `${mm}:${String(s % 60).padStart(2, '0')}`;
     if (s % 5 === 0) paintRate(Date.now() - startedAt);
+    paintQuiet();
   };
   tick();
   timerId = setInterval(tick, 1000);
@@ -953,6 +980,8 @@ async function start(): Promise<void> {
   const commitAt = fast ? COMMIT_AT_FAST : COMMIT_AT;
   cutShort.clear();
   waitingSince = 0;
+  lastWordsAt = Date.now();
+  liveEl.classList.remove('quiet');
   cutWaits.clear();
   paintLag(null, null);
   closeBlock();
@@ -1016,6 +1045,7 @@ async function start(): Promise<void> {
 function finishRun(): void {
   if (!running) return;
   running = false;
+  if (liveEl.classList.contains('quiet')) setLive('', '');
   segmenter.flush();
   closeBlock();
   void makeCards(true);
