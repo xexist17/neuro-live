@@ -451,6 +451,10 @@ function makeLlm(): Llm | null {
   if (!settings.anthropicKey.trim() || limitReached()) return null;
   const made = new Llm(settings, DEV_LLM);
   made.onCost = spent;
+  made.onSwitch = (from, to) => {
+    const name = (id: ModelId): string => MODELS.find((m) => m.id === id)?.label.split('（')[0]?.trim() ?? id;
+    showNotice(`${name(from)} 一直拒絕處理這一場的內容，這次聆聽改由 ${name(to)} 翻譯。`);
+  };
   made.usePrep(currentPrep());
   return made;
 }

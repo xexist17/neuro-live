@@ -207,6 +207,40 @@ await check('bad Claude key: one clear notice, captions fall back to the origina
   await context.close();
 });
 
+await check('a model that declines: the request goes to another model, which takes over after two in a row', async () => {
+  resetMocks();
+  const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'refuse-haiku', model: 'claude-haiku-5-5', autoCards: false, autoNotes: false });
+  await page.addInitScript(fakeSkullBaseTalk);
+  await page.reload();
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelectorAll('.seg .zh:not(.pending)').length === 3, null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelector('#notice-text').textContent.includes('改由 Claude Opus 5.5 翻譯'));
+  await page.click('#toggle');
+  await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+  await page.waitForTimeout(600);
+  const shown = await texts(page, '.seg .zh');
+  assert.ok(shown.every((t) => t && !t.includes('沒有翻譯')), `captions ${JSON.stringify(shown)}`);
+  const models = llm.requests.map((r) => r.body.model);
+  assert.equal(models[0], 'claude-haiku-5-5');
+  assert.ok(models.includes('claude-opus-5-5'));
+  assert.ok(models.filter((m) => m === 'claude-haiku-5-5').length <= 3, `asked ${models}`);
+  assert.equal(models.at(-1), 'claude-opus-5-5', 'the model that answers is asked directly from then on');
+  assert.deepEqual(errors, []);
+  await context.close();
+
+  // Every model declines: the original text stays, and the notice names the classifier's category.
+  resetMocks();
+  const all = await open({ engine: 'browser', sonioxKey: '', anthropicKey: 'refuse-claude', autoCards: false, autoNotes: false });
+  await all.page.addInitScript(fakeSkullBaseTalk);
+  await all.page.reload();
+  await all.page.click('#toggle');
+  await all.page.waitForFunction(() => document.querySelector('#notice-text').textContent.includes('模型拒絕處理這段內容（分類：bio）'), null, { timeout: 15000 });
+  await all.page.waitForFunction(() => document.querySelectorAll('.seg').length === 3, null, { timeout: 15000 });
+  assert.ok((await texts(all.page, '.seg .en'))[0].includes('GSPN'));
+  assert.deepEqual([...new Set(llm.requests.map((r) => r.body.model))].sort(), ['claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5']);
+  await all.context.close();
+});
+
 await check('bad Soniox key: explains and returns to idle', async () => {
   resetMocks();
   const { context, page } = await open({ sonioxKey: 'bad-key', anthropicKey: '' });

@@ -27,10 +27,13 @@ export interface Prep {
 }
 
 export class RefusalError extends Error {
-  constructor() {
-    super('模型拒絕處理這段內容');
+  constructor(readonly category: string | null = null) {
+    super(category ? `模型拒絕處理這段內容（分類：${category}）` : '模型拒絕處理這段內容');
   }
 }
+
+/** Tried in this order, after the chosen one, when a model declines a request. */
+const ALL_MODELS: ModelId[] = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
 
 /**
  * Per-model request settings, tuned for captions that must appear quickly.
@@ -96,7 +99,7 @@ Never copy the recognizer's nonsense words into the caption; leftover English in
 
 Sometimes a segment comes back for a second look, with what the speaker said next added under it. That happens when your first caption left a (?) or a 〔聽不清〕, or when the segment was cut off in mid-sentence: what follows often settles what a word was, and how the sentence turns out. Write the caption for the current segment again in full, resolving what the later speech makes clear and keeping the marks on what it does not. Translate only the current segment, not what came next.
 
-Reply with the caption text for the current segment and nothing else: no quotation marks, labels or notes. Your reply is put on screen exactly as written, so do the working-out of misheard words before you write: a remark such as '"pretty girl" maybe "ligated"' in the reply would appear in the middle of the caption. If the segment is only filler or noise, reply with "…".`;
+Reply with the caption text for the current segment and nothing else: no quotation marks, labels or notes, and no remarks about the recognizer's words. Whatever you write is shown on screen as the caption. If the segment is only filler or noise, reply with "…".`;
 
 const CARDS_TASK = `Your job here is term cards. Beside the captions the app shows short cards for things in the talk that this listener may not know, or may not have caught. You are given the newest stretch of transcript and the list of terms that already have a card.
 
@@ -174,15 +177,28 @@ export function describeLlmError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+interface RunOptions {
+  onText?: (soFar: string) => void;
+  signal?: AbortSignal;
+  schema?: Record<string, unknown>;
+  /** Worth thinking over, and nobody is waiting on it word by word. */
+  unhurried?: boolean;
+}
+
 export class Llm {
   private readonly client: Anthropic;
-  private readonly model: ModelId;
   private readonly settings: Settings;
   private notes: string;
   private readonly listener: string;
 
   /** Called with what each request cost, in US dollars. */
   onCost: (usd: number) => void = () => {};
+  /** Called when requests move to another model because the chosen one keeps declining. */
+  onSwitch: (from: ModelId, to: ModelId) => void = () => {};
+
+  /** The model requests go to first: the chosen one, until it keeps declining. */
+  private working: ModelId;
+  private declined = 0;
 
   constructor(settings: Settings, baseURL?: string) {
     // The key belongs to the person using this page on their own device and is
@@ -194,29 +210,46 @@ export class Llm {
       timeout: 45_000,
       ...(baseURL ? { baseURL } : {}),
     });
-    this.model = settings.model;
+    this.working = settings.model;
     this.settings = settings;
     this.notes = sessionNotes(settings, null);
     this.listener = settings.listener.trim();
   }
 
-  private async run(
-    task: string,
-    user: string,
-    maxTokens: number,
-    extra: {
-      onText?: (soFar: string) => void;
-      signal?: AbortSignal;
-      schema?: Record<string, unknown>;
-      /** Worth thinking over, and nobody is waiting on it word by word. */
-      unhurried?: boolean;
-    } = {},
-  ): Promise<string> {
-    const base = tuning(this.model);
-    const effort = extra.unhurried && this.model !== 'claude-haiku-5-5' ? { effort: 'medium' as const } : {};
+  /**
+   * A model's safety classifier sometimes declines an ordinary surgical
+   * passage. The request is then put to the other models in turn, and if the
+   * chosen model declines twice running the rest of the session goes straight
+   * to the one that answered.
+   */
+  private async run(task: string, user: string, maxTokens: number, extra: RunOptions = {}): Promise<string> {
+    const first = this.working;
+    let refusal: RefusalError | null = null;
+    for (const model of [first, ...ALL_MODELS.filter((m) => m !== first)]) {
+      try {
+        const text = await this.attempt(model, task, user, maxTokens, extra);
+        if (model === first) {
+          this.declined = 0;
+        } else if (this.working === first && ++this.declined >= 2) {
+          this.working = model;
+          this.declined = 0;
+          this.onSwitch(first, model);
+        }
+        return text;
+      } catch (err) {
+        if (!(err instanceof RefusalError)) throw err;
+        refusal ??= err;
+      }
+    }
+    throw refusal ?? new RefusalError();
+  }
+
+  private async attempt(model: ModelId, task: string, user: string, maxTokens: number, extra: RunOptions): Promise<string> {
+    const base = tuning(model);
+    const effort = extra.unhurried && model !== 'claude-haiku-5-5' ? { effort: 'medium' as const } : {};
     const stream = this.client.beta.messages.stream(
       {
-        model: this.model,
+        model,
         max_tokens: maxTokens,
         // Identical for every call of the same kind in a session, so it can be cached.
         system: [
@@ -237,8 +270,11 @@ export class Llm {
       stream.on('text', (_delta, snapshot) => onText(snapshot));
     }
     const message = await stream.finalMessage();
-    this.onCost(costOf(this.model, message.model, message.usage));
-    if (message.stop_reason === 'refusal') throw new RefusalError();
+    this.onCost(costOf(model, message.model, message.usage));
+    if (message.stop_reason === 'refusal') {
+      const details = (message as { stop_details?: { category?: string | null } | null }).stop_details;
+      throw new RefusalError(details?.category ?? null);
+    }
     return message.content
       .map((block) => (block.type === 'text' ? block.text : ''))
       .join('')

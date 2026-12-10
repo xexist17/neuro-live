@@ -165,7 +165,10 @@ export function startMockLlm() {
       return res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.' } }));
     }
 
-    const text = replyFor(body);
+    // A key of "refuse-<part of a model name>" makes those models decline everything; "refuse-claude" is all of them.
+    const refuses = /^Bearer refuse-(.+)$/.exec(req.headers.authorization ?? '')?.[1];
+    const declined = refuses !== undefined && body.model.includes(refuses);
+    const text = declined ? '' : replyFor(body);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const event = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     event('message_start', {
@@ -180,7 +183,12 @@ export function startMockLlm() {
       await sleep(8);
     }
     event('content_block_stop', { index: 0 });
-    event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 200 } });
+    event('message_delta', {
+      delta: declined
+        ? { stop_reason: 'refusal', stop_sequence: null, stop_details: { type: 'refusal', category: 'bio', explanation: null } }
+        : { stop_reason: 'end_turn', stop_sequence: null },
+      usage: { output_tokens: declined ? 0 : 200 },
+    });
     event('message_stop', {});
     res.end();
   });
