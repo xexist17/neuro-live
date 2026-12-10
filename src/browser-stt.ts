@@ -117,6 +117,20 @@ const FATAL: Record<string, string> = {
  */
 const STALL_MS = 12_000;
 
+// What the recognizer actually sent, kept for diagnosis: recognizers number and
+// repeat their results in ways that cannot be learned without seeing them.
+const LOG_MAX = 400;
+let log: string[] = [];
+let logStart = 0;
+function note(entry: string): void {
+  log.push(`${((Date.now() - logStart) / 1000).toFixed(1)} ${entry}`);
+  if (log.length > LOG_MAX) log = log.slice(-LOG_MAX);
+}
+/** The most recent recognizer events of the last run, one per line. */
+export function browserSttLog(): string {
+  return log.join('\n');
+}
+
 export const COMMIT_AT = 26;
 /** For a listener who would rather have the words sooner than settled. */
 export const COMMIT_AT_FAST = 16;
@@ -157,6 +171,69 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
     }
     return 0; // a new utterance in a reused slot
   }
+
+  // Recognizers also repeat themselves across results: some deliver every
+  // utterance as a new result that starts with everything said before it, some
+  // send a result again under another number, and a revised result can look
+  // like a new one. So whatever is about to be emitted is also checked against
+  // what was emitted lately, wherever that came from.
+  let recent: string[] = []; // normalized units emitted lately
+  let prior: string[] = []; // the last confirmed result, in full
+  const RECENT_MAX = 300;
+  const REPEAT_MIN = 6;
+  const ANCHOR = 8;
+
+  /** How many leading units of `piece` only repeat what was emitted lately. */
+  function repeated(piece: string[]): number {
+    const n = Math.min(piece.length, 400);
+    const m = recent.length;
+    if (!n || !m) return 0;
+    // The whole piece is what was just emitted.
+    if (piece.length <= m && piece.every((unit, k) => unit === recent[m - piece.length + k])) return piece.length;
+    if (n < REPEAT_MIN) return 0;
+    // The latest emitted words turn up inside the piece: everything up to them was said already.
+    let anchored = 0;
+    if (m >= ANCHOR) {
+      const tail = recent.slice(-ANCHOR);
+      for (let end = n; end >= ANCHOR && !anchored; end--) {
+        let same = 0;
+        for (let k = 0; k < ANCHOR; k++) if (piece[end - ANCHOR + k] === tail[k]) same++;
+        if (same >= ANCHOR - 2) anchored = end;
+      }
+    }
+    // The start of the piece matches a stretch of what was emitted, give or take revised words.
+    let previous: number[] = Array.from({ length: n + 1 }, (_, j) => -j);
+    let best = 0;
+    let bestLength = 0;
+    for (let i = 1; i <= m; i++) {
+      const row: number[] = [0];
+      for (let j = 1; j <= n; j++) {
+        const score = Math.max(
+          previous[j - 1]! + (recent[i - 1] === piece[j - 1] ? 1 : -1),
+          previous[j]! - 1,
+          row[j - 1]! - 1,
+        );
+        row.push(score);
+        if (score > best || (score === best && j > bestLength)) {
+          best = score;
+          bestLength = j;
+        }
+      }
+      previous = row;
+    }
+    const aligned = best >= REPEAT_MIN - 1 && best >= bestLength * 0.7 ? bestLength : 0;
+    return Math.max(anchored, aligned);
+  }
+
+  /** Passes on the units that are new, and remembers them. */
+  function emit(parts: string[], normalized: string[]): void {
+    const drop = repeated(normalized);
+    if (drop) note(`repeat ${drop}/${parts.length}`);
+    recent = [...recent, ...normalized.slice(drop)].slice(-RECENT_MAX);
+    const rest = join(parts.slice(drop));
+    if (rest) events.onFinal(rest);
+  }
+
   let pending = ''; // unconfirmed text that would be lost if the session ended now
   let startedAt = 0;
   let heardSomething = false;
@@ -171,6 +248,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
     if (!wanted || !stuck || Date.now() - lastSign < STALL_MS) return;
     lastSign = Date.now();
     afterStall = true;
+    note('stalled, restarting');
     stuck.abort();
     // A session this far gone may not even report that it ended.
     setTimeout(() => {
@@ -192,6 +270,13 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
   function onResult(event: SpeechResultEvent): void {
     heardSomething = true;
     lastSign = Date.now();
+    const seen: string[] = [];
+    for (let i = event.resultIndex; i < event.results.length && seen.length < 4; i++) {
+      const words = units(event.results[i]![0]?.transcript ?? '');
+      const shown = words.length > 8 ? `${words.slice(0, 4).join(' ')} … ${words.slice(-4).join(' ')}` : words.join(' ');
+      seen.push(`#${i}${event.results[i]!.isFinal ? 'F' : 'i'}(${words.length}) ${shown}`);
+    }
+    note(`result from ${event.resultIndex} of ${event.results.length}: ${seen.join(' | ')}`);
     let tentative = '';
     let firstOpen = true;
     for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -199,20 +284,29 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
       const parts = units(result[0]?.transcript ?? '');
       const now = parts.map(norm);
       const done = committed.get(i) ?? [];
-      const skip = alreadyEmitted(done, now);
+      let skip = alreadyEmitted(done, now);
+      // A new result that begins with the whole of the last one is that one, grown.
+      if (!done.length && prior.length && now.length >= prior.length) {
+        let same = 0;
+        for (let k = 0; k < prior.length; k++) if (now[k] === prior[k]) same++;
+        const grown = now.length > prior.length ? same >= prior.length * 0.6 : same === prior.length;
+        if (grown) skip = prior.length;
+      }
       // Text that shrank back keeps its record, so regrowing does not repeat it.
       const shrank = skip === now.length && now.length < done.length;
       if (result.isFinal) {
-        const rest = join(parts.slice(skip));
-        if (!shrank) committed.set(i, now);
-        if (rest) events.onFinal(rest);
+        if (!shrank) {
+          committed.set(i, now);
+          prior = now;
+        }
+        emit(parts.slice(skip), now.slice(skip));
         events.onEndpoint();
       } else if (firstOpen) {
         firstOpen = false;
         let upTo = skip;
         if (parts.length - skip >= commitAt * scale) {
           upTo = parts.length - Math.round(HOLD_BACK * scale);
-          events.onFinal(join(parts.slice(skip, upTo)));
+          emit(parts.slice(skip, upTo), now.slice(skip, upTo));
         }
         if (!shrank) committed.set(i, now.slice(0, upTo));
         tentative += join(parts.slice(upTo));
@@ -229,12 +323,15 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
     current = null;
     // A session that ends on its own may not confirm its last words; keep them.
     if (pending.trim()) {
-      events.onFinal(pending);
+      const parts = units(pending);
+      emit(parts, parts.map(norm));
       events.onEndpoint();
     }
     pending = '';
     events.onPartial('', '');
     committed = new Map();
+    prior = [];
+    note('end');
     if (!wanted) {
       stopped?.();
       return;
@@ -276,6 +373,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
       }
     }
     rec.onerror = ({ error }) => {
+      note(`error ${error}`);
       if (error === 'phrases-not-supported' && useHints) {
         // The session ends; onEnd restarts it without the list.
         useHints = false;
@@ -289,6 +387,7 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
     rec.onend = onEnd;
     current = rec;
     startedAt = Date.now();
+    note(`start${hints ? ` local, ${useHints ? hints.strong.length + hints.normal.length : 0} phrases` : ''}`);
     lastSign = startedAt;
     heardSomething = false;
     try {
@@ -299,6 +398,8 @@ export function startBrowserStt(lang: string, events: SttEvents, hints?: Hints, 
     }
   }
 
+  log = [];
+  logStart = Date.now();
   events.onState('connecting');
   begin();
 

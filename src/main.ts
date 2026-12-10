@@ -4,6 +4,7 @@ import {
   COMMIT_AT,
   COMMIT_AT_FAST,
   browserSttAvailable,
+  browserSttLog,
   localSttMissing,
   localSttSupported,
   localSttTakesTerms,
@@ -1380,6 +1381,19 @@ $('settings-form').addEventListener('submit', () => {
   applySettings();
   if (running) showNotice('新的設定會在下次開始聆聽時生效。');
   else ensurePrep();
+});
+$('copy-log').addEventListener('click', () => {
+  const text = browserSttLog();
+  dialog.close();
+  if (!text) {
+    showNotice('還沒有辨識紀錄。先用「瀏覽器內建」或「本機辨識」聽一段再複製。');
+    return;
+  }
+  const report = `NeuroLive 辨識紀錄｜引擎 ${settings.engine}｜${navigator.userAgent}\n${text}`;
+  navigator.clipboard.writeText(report).then(
+    () => showNotice('辨識紀錄已複製，可以直接貼上。'),
+    () => showNotice('無法複製到剪貼簿。'),
+  );
 });
 $('clear').addEventListener('click', () => {
   if (running) {

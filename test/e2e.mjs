@@ -892,6 +892,95 @@ for (const cumulative of [false, true]) {
   });
 }
 
+// Other ways recognizers repeat themselves. `style`:
+//  - cumulative: every utterance is a new result that starts with everything said before it
+//  - window: only the last two results are kept, so each one turns up again under a lower number
+//  - rewritten: one long unconfirmed result whose earlier words get revised and shifted as it grows
+function fakeRepeater(style) {
+  const SAID = [
+    'You open the dura and wait until the brain relaxes before you go any deeper.',
+    'Then you follow the sphenoid ridge down to the optic nerve and the carotid artery.',
+    'Once you have found CSF a big part of the operation is done.',
+    'The falciform ligament is cut first when the optic nerve is severely compressed.',
+  ];
+  window.__said = SAID.join(' ');
+  const final = (transcript) => ({ isFinal: true, length: 1, 0: { transcript } });
+  const open = (transcript) => ({ isFinal: false, length: 1, 0: { transcript } });
+  const list = (items) => Object.assign({ length: items.length }, items);
+  window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() {
+      setTimeout(() => this.onstart?.(), 20);
+      let at = 100;
+      const send = (resultIndex, items) => setTimeout(() => this.onresult?.({ resultIndex, results: list(items) }), (at += 60));
+      if (style === 'cumulative') {
+        SAID.forEach((_, i) => {
+          const before = SAID.slice(0, i).map((_, k) => final(SAID.slice(0, k + 1).join(' ')));
+          const now = SAID.slice(0, i + 1).join(' ');
+          send(i, [...before, open(now.split(' ').slice(0, -3).join(' '))]);
+          send(i, [...before, final(now)]);
+        });
+      } else if (style === 'window') {
+        SAID.forEach((line, i) => {
+          const kept = i ? [final(SAID[i - 1])] : [];
+          send(0, [...kept, open(line.split(' ').slice(0, 5).join(' '))]);
+          send(0, [...kept, final(line)]);
+        });
+      } else {
+        const words = window.__said.split(' ');
+        for (let n = 6; n <= words.length; n += 6) {
+          const heard = words.slice(0, n);
+          // From time to time the recognizer rethinks what it has: a word changes and one is squeezed in.
+          if (n % 18 === 0) heard.splice(n - 9, 3, 'erm', heard[n - 9].toUpperCase() + 'x', heard[n - 8], heard[n - 7] + 's');
+          send(0, [open(heard.join(' '))]);
+        }
+        send(0, [final(words.join(' '))]);
+      }
+    }
+    stop() { setTimeout(() => this.onend?.(), 20); }
+    abort() { setTimeout(() => this.onend?.(), 20); }
+  };
+}
+
+for (const style of ['cumulative', 'window', 'rewritten']) {
+  await check(`built-in recognizer: results that repeat themselves (${style}) are not shown twice`, async () => {
+    resetMocks();
+    const { context, page, errors } = await open({ engine: 'browser', sonioxKey: '', anthropicKey: '', pace: 'fast' });
+    await page.addInitScript(fakeRepeater, style);
+    await page.reload();
+    await page.click('#toggle');
+    await page.waitForFunction(() => document.querySelector('#segments').textContent.includes('severely compressed'), null, { timeout: 15000 });
+    await page.waitForTimeout(400);
+    await page.click('#toggle');
+    await page.waitForFunction(() => document.querySelector('#status-text').textContent === '待機');
+    const shown = (await texts(page, '.seg .en')).join(' ').replace(/\s+/g, ' ').trim();
+    const said = await page.evaluate(() => window.__said);
+    const words = shown.toLowerCase().replace(/[^a-z ]/g, '').split(' ');
+    // No run of four words may occur twice, and nearly nothing may be missing or extra.
+    const runs = new Set();
+    for (let k = 0; k + 4 <= words.length; k++) {
+      const run = words.slice(k, k + 4).join(' ');
+      assert.ok(!runs.has(run), `"${run}" shown twice in: ${shown}`);
+      runs.add(run);
+    }
+    if (style === 'rewritten') {
+      assert.ok(Math.abs(words.length - said.split(' ').length) <= 6, `${words.length} words shown for ${said.split(' ').length} said: ${shown}`);
+    } else {
+      assert.equal(shown, said);
+    }
+
+    // The raw events can be copied out for diagnosis.
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.click('#open-settings');
+    await page.click('#copy-log');
+    await page.waitForFunction(() => document.querySelector('#notice-text').textContent.includes('已複製'));
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    assert.match(copied, /^NeuroLive 辨識紀錄｜引擎 browser｜/);
+    assert.match(copied, /result from \d+ of \d+: #\d+[Fi]\(\d+\) /);
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+}
+
 // A speaker who never pauses: one unconfirmed result that keeps growing, with no punctuation.
 function fakeNonStopSpeaker() {
   const WORDS = Array.from({ length: 120 }, (_, i) => (i % 17 === 9 ? 'so' : `word${i}`));
